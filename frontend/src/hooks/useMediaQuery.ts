@@ -30,8 +30,3 @@ export function useMediaQuery(query: string): boolean {
 export function useIsMobile(): boolean {
   return useMediaQuery('(max-width: 768px)');
 }
-
-/** Convenience: true when viewport is <= 1024px */
-export function useIsTablet(): boolean {
-  return useMediaQuery('(max-width: 1024px)');
-}

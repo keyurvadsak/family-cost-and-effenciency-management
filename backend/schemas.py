@@ -189,6 +189,8 @@ class ConsolidatedSummaryResponse(BaseModel):
     total_asset: float = 0.0
     total_liability: float = 0.0
     asset_liability_diff: float = 0.0
+    trial_balance_reconciled: bool = True
+    trial_balance_diff: float = 0.0
     available_years: List[str]
     available_months: List[str]
     available_categories: List[str]

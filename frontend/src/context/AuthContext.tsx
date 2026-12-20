@@ -1,6 +1,8 @@
 import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
 import { authApi } from '../api';
 import type { User } from '../api';
+import { queryClient } from '../lib/queryClient';
+import { prefetchAfterLogin } from '../hooks/useLedgerQueries';
 
 interface AuthContextType {
   user: User | null;
@@ -11,22 +13,44 @@ interface AuthContextType {
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
+const USER_CACHE_KEY = 'family_user_cache';
+
+function readCachedUser(): User | null {
+  try {
+    const token = localStorage.getItem('family_token');
+    const raw = localStorage.getItem(USER_CACHE_KEY);
+    if (!token || !raw) return null;
+    return JSON.parse(raw) as User;
+  } catch {
+    return null;
+  }
+}
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
-  const [user, setUser] = useState<User | null>(null);
-  const [loading, setLoading] = useState(true);
+  const cachedInitial = readCachedUser();
+  const [user, setUser] = useState<User | null>(cachedInitial);
+  // Only block if we have a token but NO cached user profile yet
+  const [loading, setLoading] = useState<boolean>(() => {
+    const token = localStorage.getItem('family_token');
+    return Boolean(token && !cachedInitial);
+  });
 
   const fetchUser = useCallback(async () => {
     const token = localStorage.getItem('family_token');
     if (!token) {
+      localStorage.removeItem(USER_CACHE_KEY);
+      setUser(null);
       setLoading(false);
       return;
     }
     try {
       const u = await authApi.getCurrentUser();
       setUser(u);
+      localStorage.setItem(USER_CACHE_KEY, JSON.stringify(u));
+      prefetchAfterLogin();
     } catch {
       localStorage.removeItem('family_token');
+      localStorage.removeItem(USER_CACHE_KEY);
       setUser(null);
     } finally {
       setLoading(false);
@@ -40,11 +64,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const login = useCallback(async (username: string, password: string) => {
     await authApi.login(username, password);
     const u = await authApi.getCurrentUser();
+    localStorage.setItem(USER_CACHE_KEY, JSON.stringify(u));
     setUser(u);
+    prefetchAfterLogin();
   }, []);
 
   const logout = useCallback(() => {
     authApi.logout();
+    localStorage.removeItem(USER_CACHE_KEY);
+    queryClient.clear();
     setUser(null);
   }, []);
 

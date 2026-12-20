@@ -23,6 +23,35 @@ api.interceptors.request.use(
   }
 );
 
+// Broadcast 401 session expiration cleanly
+api.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    const status = error?.response?.status;
+    const url: string = error?.config?.url || '';
+    if (status === 401 && !url.includes('/auth/login')) {
+      window.dispatchEvent(new CustomEvent('vadsak:session-expired'));
+    }
+    return Promise.reject(error);
+  }
+);
+
+export function formatApiError(
+  err: any,
+  t: (k: 'networkErrorReason' | 'permissionErrorReason' | 'serverErrorReason') => string
+): string {
+  if (!err?.response) {
+    return t('networkErrorReason');
+  }
+  const status = err.response.status;
+  const detail = err.response?.data?.detail;
+  if (typeof detail === 'string' && detail.trim()) {
+    return detail.trim();
+  }
+  if (status === 403) return t('permissionErrorReason');
+  return t('serverErrorReason');
+}
+
 // Types
 export interface User {
   id: number;
@@ -259,6 +288,8 @@ export interface ConsolidatedSummary {
   total_asset?: number;
   total_liability?: number;
   asset_liability_diff?: number;
+  trial_balance_reconciled?: boolean;
+  trial_balance_diff?: number;
   available_years: string[];
   available_months: string[];
   available_categories: string[];
@@ -383,6 +414,12 @@ export interface AccountStatementTx {
   business_stream: string;
   transfer_account?: string;
   transfer_account_label?: string;
+  debit?: number;
+  credit?: number;
+  running_balance?: number;
+  running_signed?: number;
+  balance_side?: 'Dr' | 'Cr';
+  tx_reconciled?: boolean;
   inflow: number;
   outflow: number;
   split_amount: number;
@@ -397,10 +434,20 @@ export interface AccountStatementData {
   account_name: string;
   root_type?: string;
   gujarati_name?: string;
+  opening_balance?: number;
+  total_debit?: number;
+  total_credit?: number;
+  closing_balance?: number;
+  closing_signed?: number;
+  closing_side?: 'Dr' | 'Cr';
+  reconciled?: boolean;
+  unbalanced_count?: number;
   total_inflow: number;
   total_outflow: number;
   net_balance: number;
   transaction_count: number;
+  total_matching?: number;
+  has_more?: boolean;
   transactions: AccountStatementTx[];
 }
 
@@ -417,8 +464,13 @@ export const consolidatedApi = {
     const response = await api.get('/consolidated/income-statement', { params: { start_date: startDate, end_date: endDate } });
     return response.data;
   },
-  getAccountStatement: async (account: string): Promise<AccountStatementData> => {
-    const response = await api.get('/consolidated/account-statement', { params: { account } });
+  getAccountStatement: async (
+    account: string,
+    opts?: { limit?: number; offset?: number; search?: string }
+  ): Promise<AccountStatementData> => {
+    const response = await api.get('/consolidated/account-statement', {
+      params: { account, ...opts },
+    });
     return response.data;
   },
   upload: async (file: File, typeFile?: File | null): Promise<ConsolidatedUploadResponse> => {

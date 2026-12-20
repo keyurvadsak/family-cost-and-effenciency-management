@@ -1,5 +1,5 @@
 import datetime
-from sqlalchemy import Column, Integer, String, Float, ForeignKey, DateTime, Date, JSON, Boolean
+from sqlalchemy import Column, Integer, String, Float, ForeignKey, DateTime, Date, JSON, Boolean, Index
 from sqlalchemy.orm import relationship
 from database import Base
 
@@ -34,17 +34,21 @@ class FamilyExpense(Base):
     __tablename__ = "family_expenses"
 
     id = Column(Integer, primary_key=True, index=True)
-    family_member_id = Column(Integer, ForeignKey("family_members.id", ondelete="CASCADE"), nullable=False)
+    family_member_id = Column(Integer, ForeignKey("family_members.id", ondelete="CASCADE"), nullable=False, index=True)
     amount = Column(Float, nullable=False)
-    category = Column(String, nullable=False) # e.g. Groceries, Bills, Medical
+    category = Column(String, nullable=False, index=True) # e.g. Groceries, Bills, Medical
     description = Column(String, nullable=True)
-    date = Column(Date, default=datetime.date.today, nullable=False)
+    date = Column(Date, default=datetime.date.today, nullable=False, index=True)
     added_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
 
     # Relationships
     family_member = relationship("FamilyMember", back_populates="expenses")
     creator = relationship("User", back_populates="expenses_added")
+
+    __table_args__ = (
+        Index("ix_family_expense_member_date", "family_member_id", "date"),
+    )
 
 
 class Business(Base):
@@ -69,8 +73,8 @@ class BusinessRecord(Base):
     __tablename__ = "business_records"
 
     id = Column(Integer, primary_key=True, index=True)
-    business_id = Column(Integer, ForeignKey("businesses.id", ondelete="CASCADE"), nullable=False)
-    date = Column(Date, default=datetime.date.today, nullable=False) # YYYY-MM-DD format
+    business_id = Column(Integer, ForeignKey("businesses.id", ondelete="CASCADE"), nullable=False, index=True)
+    date = Column(Date, default=datetime.date.today, nullable=False, index=True) # YYYY-MM-DD format
     cost = Column(Float, default=0.0, nullable=False)
     revenue = Column(Float, default=0.0, nullable=False)
     expenses = Column(Float, default=0.0, nullable=False) # standard operational expenses
@@ -82,14 +86,18 @@ class BusinessRecord(Base):
     business = relationship("Business", back_populates="records")
     creator = relationship("User", back_populates="records_added")
 
+    __table_args__ = (
+        Index("ix_biz_record_biz_date", "business_id", "date"),
+    )
+
 
 class BusinessInvestment(Base):
     __tablename__ = "business_investments"
 
     id = Column(Integer, primary_key=True, index=True)
-    business_id = Column(Integer, ForeignKey("businesses.id", ondelete="CASCADE"), nullable=False)
+    business_id = Column(Integer, ForeignKey("businesses.id", ondelete="CASCADE"), nullable=False, index=True)
     person_name = Column(String, nullable=False)
-    date = Column(Date, default=datetime.date.today, nullable=False) # YYYY-MM-DD format
+    date = Column(Date, default=datetime.date.today, nullable=False, index=True) # YYYY-MM-DD format
     amount = Column(Float, nullable=False)
     type = Column(String, nullable=False) # "INVESTMENT" or "WITHDRAWAL"
     added_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
@@ -98,6 +106,10 @@ class BusinessInvestment(Base):
     # Relationships
     business = relationship("Business", back_populates="investments")
     creator = relationship("User")
+
+    __table_args__ = (
+        Index("ix_biz_inv_biz_date", "business_id", "date"),
+    )
 
 
 class ConsolidatedTransaction(Base):
@@ -117,7 +129,7 @@ class ConsolidatedTransaction(Base):
     # Categorization and mapping
     primary_account = Column(String, index=True, nullable=False)  # E.g. "INCOME:LOOMS", "EXPENSES:Medical"
     category_group = Column(String, index=True, nullable=False)  # Human-readable Gujarati category group
-    business_stream = Column(String, index=True, default="અન્ય વ્યવસાય / આવક", nullable=False)  # Business stream e.g. "લૂમ્સ (LOOMS)", "પ્રિશા ફેબ / એમ્બ્રોઈડરી"
+    business_stream = Column(String, index=True, default="અન્ય વ્યવસાય / આવક", nullable=False)
     is_journal = Column(Boolean, default=False, nullable=False)  # True if non-cashbook transaction
     financial_year = Column(String, index=True, nullable=False)  # E.g. "2025-26"
 
@@ -129,19 +141,28 @@ class ConsolidatedTransaction(Base):
     splits = relationship("ConsolidatedSplit", back_populates="transaction", cascade="all, delete-orphan")
     creator = relationship("User")
 
+    __table_args__ = (
+        Index("ix_consolidated_tx_date_id", "date", "id"),
+        Index("ix_consolidated_tx_fy_date", "financial_year", "date"),
+    )
+
 
 class ConsolidatedSplit(Base):
     __tablename__ = "consolidated_splits"
 
     id = Column(Integer, primary_key=True, index=True)
-    transaction_id = Column(Integer, ForeignKey("consolidated_transactions.id", ondelete="CASCADE"), nullable=False)
+    transaction_id = Column(Integer, ForeignKey("consolidated_transactions.id", ondelete="CASCADE"), nullable=False, index=True)
     account_name = Column(String, index=True, nullable=False)
-    account_type = Column(String, nullable=False)  # ASSET, LIABILITY, INCOME, EXPENSE, EQUITY
+    account_type = Column(String, nullable=False, index=True)  # ASSET, LIABILITY, INCOME, EXPENSE, EQUITY
     amount = Column(Float, nullable=False)  # Positive = Debit, Negative = Credit
     memo = Column(String, nullable=True)
 
     # Relationship
     transaction = relationship("ConsolidatedTransaction", back_populates="splits")
+
+    __table_args__ = (
+        Index("ix_consolidated_split_acc_type", "account_name", "account_type"),
+    )
 
 
 class ConsolidatedAccount(Base):
@@ -162,4 +183,3 @@ class ConsolidatedAccount(Base):
     display_order = Column(Integer, default=100)
     is_active = Column(Boolean, default=True)
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
-

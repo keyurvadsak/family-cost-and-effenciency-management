@@ -1,316 +1,317 @@
-import React, { useEffect, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { familyApi, authApi, businessApi } from '../api';
-import type { FamilyMember, Business, User } from '../api';
-import { Plus, Trash2, UserPlus, Users, Shield, ArrowLeft, Briefcase, ChevronDown, ChevronUp, Check } from 'lucide-react';
+import React, { useState } from 'react';
+import { Plus, Trash2, UserPlus, Users, Shield, Briefcase, Check } from 'lucide-react';
+import { authApi, businessApi, familyApi, formatApiError, type FamilyMember } from '../api';
+import {
+  useFamilyMembersQuery,
+  useBusinessesQuery,
+  useUsersQuery,
+  useCreateFamilyMemberMutation,
+  useDeleteFamilyMemberMutation,
+} from '../hooks/useLedgerQueries';
+import { queryClient, queryKeys } from '../lib/queryClient';
 import { useToast } from '../context/ToastContext';
-import { useIsMobile } from '../hooks/useMediaQuery';
-import LoadingScreen from '../components/ui/LoadingScreen';
+import { useLanguage } from '../context/LanguageContext';
+import { Button } from '../components/ui/Button';
+import { Input, Select } from '../components/ui/FormControls';
+import { Avatar } from '../components/ui/Avatar';
+import { Badge } from '../components/ui/Badge';
+import { DropdownMenu } from '../components/ui/DropdownMenu';
+import { ConfirmDialog } from '../components/ui/ConfirmDialog';
+import { PageSkeleton } from '../components/ui/Skeleton';
 
 export default function AdminPage() {
-  const navigate = useNavigate();
   const { showToast } = useToast();
-  const isMobile = useIsMobile();
+  const { t } = useLanguage();
 
-  const [members, setMembers] = useState<FamilyMember[]>([]);
+  const membersQ = useFamilyMembersQuery();
+  const businessesQ = useBusinessesQuery();
+  const usersQ = useUsersQuery();
+
+  const members = membersQ.data || [];
+  const businesses = businessesQ.data || [];
+  const users = usersQ.data || [];
+
+  const createMemberMut = useCreateFamilyMemberMutation();
+  const deleteMemberMut = useDeleteFamilyMemberMutation();
+
   const [newMemberName, setNewMemberName] = useState('');
   const [newMemberManagerIds, setNewMemberManagerIds] = useState<number[]>([]);
+  const [confirmDeleteMember, setConfirmDeleteMember] = useState<FamilyMember | null>(null);
 
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [role, setRole] = useState<'admin' | 'member'>('member');
-
-  const [businesses, setBusinesses] = useState<Business[]>([]);
-  const [users, setUsers] = useState<User[]>([]);
-
-  const [loading, setLoading] = useState(true);
-  const [actionLoading, setActionLoading] = useState(false);
-
-  const [openSection, setOpenSection] = useState<'members' | 'accounts' | 'managers' | null>('members');
-
-  const loadData = async () => {
-    try {
-      const [list, bizList, userList] = await Promise.all([
-        familyApi.list(),
-        businessApi.list(),
-        authApi.getUsers(),
-      ]);
-      setMembers(list);
-      setBusinesses(bizList);
-      setUsers(userList);
-    } catch (err) {
-      console.error(err);
-      showToast('ડેટા મેળવવામાં નિષ્ફળતા મળી.', 'error');
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  useEffect(() => { loadData(); }, []);
+  const [regLoading, setRegLoading] = useState(false);
 
   const handleAddMember = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newMemberName.trim()) return;
-    setActionLoading(true);
     try {
-      const created = await familyApi.create(newMemberName.trim(), newMemberManagerIds);
-      setMembers(prev => [...prev, created].sort((a, b) => a.name.localeCompare(b.name)));
-      showToast(`પરિવારના મોભી "${created.name}" સફળતાપૂર્વક ઉમેરવામાં આવ્યા છે!`);
+      const created = await createMemberMut.mutateAsync({
+        name: newMemberName.trim(),
+        allowed_user_ids: newMemberManagerIds,
+      });
       setNewMemberName('');
       setNewMemberManagerIds([]);
+      showToast(`${created.name} ${t('savedLabel')}`);
     } catch (err: any) {
-      console.error(err);
-      showToast(err.response?.data?.detail || 'પરિવારના મોભી ઉમેરવામાં ભૂલ આવી છે.', 'error');
-    } finally {
-      setActionLoading(false);
+      showToast(formatApiError(err, t), 'error');
     }
   };
 
-  const handleDeleteMember = async (id: number, name: string) => {
-    if (!window.confirm(`શું તમે ખરેખર પરિવારના મોભી "${name}" ને કાઢી નાખવા માંગો છો? આનાથી તેમના સંકળાયેલા તમામ માસિક ખર્ચાઓ પણ કાયમ માટે કાઢી નાખવામાં આવશે.`)) return;
+  const handleConfirmDeleteMember = async () => {
+    if (!confirmDeleteMember) return;
+    const targetName = confirmDeleteMember.name;
     try {
-      await familyApi.delete(id);
-      setMembers(prev => prev.filter(m => m.id !== id));
-      showToast(`પરિવારના મોભી "${name}" ને સફળતાપૂર્વક કાઢી નાખવામાં આવ્યા છે.`);
+      await deleteMemberMut.mutateAsync(confirmDeleteMember.id);
+      setConfirmDeleteMember(null);
+      showToast(`${targetName} — ${t('delete')}`);
     } catch (err: any) {
-      console.error(err);
-      showToast(err.response?.data?.detail || 'પરિવારના મોભીને કાઢી નાખવામાં ભૂલ આવી છે.', 'error');
+      showToast(formatApiError(err, t), 'error');
     }
   };
 
   const handleRegisterUser = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!username.trim() || !password.trim()) return;
-    setActionLoading(true);
+    setRegLoading(true);
     try {
-      await authApi.register(username.trim(), password.trim(), role);
-      showToast(`નવું એકાઉન્ટ "${username}" ${role === 'admin' ? 'એડમિન' : 'સભ્ય'} પરવાનગી સાથે રજીસ્ટર થયું.`);
+      const created = await authApi.register(username.trim(), password.trim(), role);
+      queryClient.setQueryData(queryKeys.users, (old: any) => [...(old || []), created]);
       setUsername('');
       setPassword('');
       setRole('member');
+      showToast(`${created.username} ${t('savedLabel')}`);
     } catch (err: any) {
-      console.error(err);
-      showToast(err.response?.data?.detail || 'એકાઉન્ટ રજીસ્ટર કરવામાં ભૂલ.', 'error');
+      showToast(formatApiError(err, t), 'error');
     } finally {
-      setActionLoading(false);
-    }
-  };
-
-  const handleManagerChange = async (bizId: number, val: string) => {
-    try {
-      const managerId = val ? parseInt(val) : null;
-      await businessApi.updateManager(bizId, managerId);
-      setBusinesses(prev => prev.map(b => b.id === bizId ? { ...b, manager_id: managerId } : b));
-      showToast('સંચાલક અપડેટ થયા.');
-    } catch (err: any) {
-      console.error(err);
-      showToast('સંચાલક અપડેટ ભૂલ.', 'error');
+      setRegLoading(false);
     }
   };
 
   const toggleFamilyAccess = async (member: FamilyMember, userId: number) => {
+    const current = member.allowed_user_ids || [];
+    const nextIds = current.includes(userId)
+      ? current.filter((id) => id !== userId)
+      : [...current, userId];
     try {
-      const currentIds = member.allowed_user_ids || [];
-      const newIds = currentIds.includes(userId)
-        ? currentIds.filter(id => id !== userId)
-        : [...currentIds, userId];
-      await familyApi.updateAccess(member.id, newIds);
-      setMembers(prev => prev.map(m => m.id === member.id ? { ...m, allowed_user_ids: newIds } : m));
-      showToast('એક્સેસ અપડેટ થઈ.');
+      await familyApi.updateAccess(member.id, nextIds);
+      queryClient.setQueryData<FamilyMember[]>(queryKeys.familyMembers, (old) =>
+        (old || []).map((m) => (m.id === member.id ? { ...m, allowed_user_ids: nextIds } : m))
+      );
+      showToast(`${member.name} — ${t('savedLabel')}`);
     } catch (err: any) {
-      console.error(err);
-      showToast('એક્સેસ અપડેટ ભૂલ.', 'error');
+      showToast(formatApiError(err, t), 'error');
     }
   };
 
-  const toggleSection = (section: 'members' | 'accounts' | 'managers') => {
-    setOpenSection(prev => prev === section ? null : section);
+  const handleManagerChange = async (bizId: number, val: string) => {
+    const managerId = val ? parseInt(val, 10) : null;
+    try {
+      const updated = await businessApi.updateManager(bizId, managerId);
+      queryClient.setQueryData(queryKeys.businesses, (old: any) =>
+        (old || []).map((b: any) => (b.id === bizId ? updated : b))
+      );
+      showToast(`${updated.name} — ${t('savedLabel')}`);
+    } catch (err: any) {
+      showToast(formatApiError(err, t), 'error');
+    }
   };
 
-  if (loading) return <LoadingScreen />;
-
-  const renderSectionHeader = (
-    section: 'members' | 'accounts' | 'managers',
-    icon: React.ReactNode,
-    title: string,
-    children: React.ReactNode
-  ) => {
-    const isOpen = !isMobile || openSection === section;
-    const HeaderElement = isMobile ? 'button' : 'div';
-
-    return (
-      <div className="glass-card admin-panel-card">
-        <HeaderElement
-          onClick={() => isMobile && toggleSection(section)}
-          className={`admin-panel-header ${isMobile ? 'admin-panel-header-collapsible' : ''} ${!isOpen ? 'admin-panel-header-closed' : ''}`}
-          style={{ padding: isMobile ? '16px 20px' : '20px 24px' }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-            {icon}
-            <h3 className="admin-panel-title">{title}</h3>
-          </div>
-          {isMobile && (
-            isOpen ? <ChevronUp size={18} color="var(--text-muted)" /> : <ChevronDown size={18} color="var(--text-muted)" />
-          )}
-        </HeaderElement>
-        {isOpen && (
-          <div className="admin-panel-body animate-fade-in" style={{ padding: isMobile ? '20px' : '24px' }}>
-            {children}
-          </div>
-        )}
-      </div>
-    );
-  };
+  if (membersQ.isLoading && businessesQ.isLoading) {
+    return <PageSkeleton cards={3} rows={6} />;
+  }
 
   return (
-    <div className="animate-fade-in" style={{ display: 'flex', flexDirection: 'column', gap: '16px', maxWidth: '1200px', margin: '0 auto', width: '100%' }}>
-
-      {/* Page Header */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: '16px', marginBottom: '28px', flexWrap: 'wrap' }}>
-        <button className="back-navigation-btn" onClick={() => navigate('/dashboard')}>
-          <ArrowLeft size={16} />
-          <span>પોર્ટલ</span>
-        </button>
-        <div style={{ flex: 1, minWidth: '200px' }}>
-          <h1 style={{ fontSize: isMobile ? '1.4rem' : '1.75rem', display: 'flex', alignItems: 'center', gap: '10px', fontWeight: 800 }}>
-            <Shield size={24} color="var(--primary)" />
-            એડમિન સેટિંગ્સ
-          </h1>
-          <p style={{ color: 'var(--text-muted)', fontSize: '0.85rem', marginTop: '4px' }}>પરિવાર, એકાઉન્ટ અને ધંધા સંચાલન</p>
-        </div>
+    <div className="page-stack animate-fade-in">
+      <div>
+        <h1 className="type-h1" style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <Shield size={22} color="var(--gold)" />
+          <span>{t('navAdmin')}</span>
+        </h1>
+        <p className="type-caption">{t('adminModuleDesc')}</p>
       </div>
 
-      <div style={{ display: 'grid', gap: '16px', gridTemplateColumns: isMobile ? '1fr' : 'repeat(auto-fit, minmax(380px, 1fr))', alignItems: 'start' }}>
-        {/* Panel 1: Family Members */}
-        {renderSectionHeader('members',
-          <Users size={18} color="var(--primary)" />,
-          'પરિવારના સભ્યો',
-          <>
-            <form onSubmit={handleAddMember} style={{ display: 'flex', flexDirection: 'column' }}>
-              <div className="form-group">
-                <label className="form-label">નવા મોભી સભ્યનું નામ</label>
-                <input type="text" className="input-field" placeholder="દા.ત. જયેશભાઈ" value={newMemberName} onChange={e => setNewMemberName(e.target.value)} required />
-              </div>
-              <div className="form-group" style={{ marginBottom: '20px' }}>
-                <label className="form-label">ખર્ચ ઉમેરવાની પરવાનગી</label>
-                <div className="admin-checkbox-list">
-                  {users.map(u => (
-                    <label key={u.id} className="admin-checkbox-item">
-                      <div className="admin-custom-checkbox" style={{
-                        background: newMemberManagerIds.includes(u.id) ? 'var(--primary)' : 'var(--bg-input)',
-                        borderColor: newMemberManagerIds.includes(u.id) ? 'var(--primary)' : 'var(--border-glass)',
-                      }}>
-                        {newMemberManagerIds.includes(u.id) && <Check size={12} color="var(--text-btn-primary)" />}
-                      </div>
-                      <input type="checkbox" style={{ display: 'none' }} checked={newMemberManagerIds.includes(u.id)} onChange={() => setNewMemberManagerIds(prev => prev.includes(u.id) ? prev.filter(id => id !== u.id) : [...prev, u.id])} />
-                      <span style={{ fontSize: '0.85rem', fontWeight: 500 }}>{u.username}</span>
-                    </label>
-                  ))}
-                </div>
-              </div>
-              <button type="submit" className="btn btn-primary" disabled={actionLoading} style={{ width: '100%' }}>
-                <Plus size={16} /> ઉમેરો
-              </button>
-            </form>
-
-            <div className="admin-list-wrapper">
-              <span className="admin-list-title">નોંધાયેલા સભ્યો ({members.length})</span>
-              {members.length === 0 ? (
-                <p style={{ color: 'var(--text-muted)', fontSize: '0.8rem' }}>કોઈ સભ્ય ઉમેરાયેલ નથી.</p>
-              ) : (
-                <div className="admin-members-list">
-                  {members.map(m => (
-                    <div key={m.id} className="admin-member-row">
-                      <div style={{ display: 'flex', justifyContent: 'space-between', width: '100%', alignItems: 'center' }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                          <div className="admin-member-avatar">{m.name.charAt(0).toUpperCase()}</div>
-                          <span style={{ fontSize: '0.9rem', fontWeight: 600 }}>{m.name}</span>
-                        </div>
-                        <button className="btn-icon" style={{ color: 'var(--error)', width: '32px', height: '32px', minHeight: '32px', borderRadius: 'var(--radius-sm)' }} onClick={() => handleDeleteMember(m.id, m.name)} title="દૂર કરો">
-                          <Trash2 size={16} />
-                        </button>
-                      </div>
-                      <div className="admin-access-section">
-                        <span className="text-overline" style={{ fontSize: '0.7rem' }}>પરવાનગી:</span>
-                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginTop: '6px' }}>
-                          {users.map(u => {
-                            const isAllowed = (m.allowed_user_ids || []).includes(u.id);
-                            return (
-                              <button key={u.id} onClick={() => toggleFamilyAccess(m, u.id)} className="admin-access-chip" style={{
-                                background: isAllowed ? 'var(--primary-muted)' : 'var(--bg-input)',
-                                borderColor: isAllowed ? 'var(--primary)' : 'var(--border-glass)',
-                                color: isAllowed ? 'var(--primary)' : 'var(--text-muted)',
-                              }}>
-                                {isAllowed && <Check size={10} />}
-                                {u.username}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </>
-        )}
-
-        {/* Panel 2: Register Account */}
-        {renderSectionHeader('accounts',
-          <UserPlus size={18} color="var(--secondary)" />,
-          'નવું લોગિન એકાઉન્ટ',
-          <form onSubmit={handleRegisterUser} style={{ display: 'flex', flexDirection: 'column' }}>
-            <div className="form-group">
-              <label className="form-label">Username</label>
-              <input type="text" className="input-field" placeholder="વપરાશકર્તાનું નામ" value={username} onChange={e => setUsername(e.target.value)} required />
-            </div>
-            <div className="form-group">
-              <label className="form-label">Password</label>
-              <input type="password" className="input-field" placeholder="પાસવર્ડ" value={password} onChange={e => setPassword(e.target.value)} required />
-            </div>
-            <div className="form-group" style={{ marginBottom: '24px' }}>
-              <label className="form-label">રોલ (પરવાનગી)</label>
-              <select className="input-field" value={role} onChange={e => setRole(e.target.value as any)}>
-                <option value="member">સભ્ય (વાંચવા અને ડેટા નોંધવા)</option>
-                <option value="admin">એડમિન (સંપૂર્ણ નિયંત્રણ)</option>
-              </select>
-            </div>
-            <button type="submit" className="btn btn-primary" style={{ width: '100%' }} disabled={actionLoading}>
-              <Shield size={16} /> રજીસ્ટર કરો
-            </button>
-          </form>
-        )}
-
-        {/* Panel 3: Business Manager Assignment */}
-        {renderSectionHeader('managers',
-          <Briefcase size={18} color="var(--accent)" />,
-          'ધંધાના સંચાલક',
-          <div>
-            <span className="admin-list-title">નોંધાયેલા ધંધાઓ ({businesses.length})</span>
-            {businesses.length === 0 ? (
-              <p style={{ color: 'var(--text-muted)', fontSize: '0.8rem' }}>કોઈ ધંધો નથી.</p>
-            ) : (
-              <div className="admin-members-list">
-                {businesses.map(biz => (
-                  <div key={biz.id} className="admin-member-row" style={{ padding: '16px', gap: '12px' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                      <div className="admin-member-avatar" style={{ background: 'rgba(96, 165, 250, 0.1)', color: 'var(--secondary)' }}>
-                        <Briefcase size={14} />
-                      </div>
-                      <span style={{ fontWeight: 600, fontSize: '0.9rem' }}>{biz.name}</span>
-                    </div>
-                    <select className="input-field" style={{ padding: '8px 12px', fontSize: '0.85rem' }} value={biz.manager_id || ''} onChange={e => handleManagerChange(biz.id, e.target.value)}>
-                      <option value="">કોઈ સંચાલક નથી</option>
-                      {users.map(u => (<option key={u.id} value={u.id}>{u.username}</option>))}
-                    </select>
-                  </div>
-                ))}
-              </div>
-            )}
+      <div
+        style={{
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 340px), 1fr))',
+          gap: 18,
+          alignItems: 'start',
+        }}
+      >
+        {/* Panel 1: Family Members & Permissions */}
+        <section className="mh-card" style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 18 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <Users size={18} color="var(--gold)" />
+            <h2 className="type-h2">{t('navFamily')} ({members.length})</h2>
           </div>
-        )}
+
+          <form onSubmit={handleAddMember} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <Input
+              label={t('registeredMembers')}
+              value={newMemberName}
+              onChange={(e) => setNewMemberName(e.target.value)}
+              placeholder="e.g. Jayeshbhai"
+              required
+            />
+
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+              {users.map((u) => {
+                const active = newMemberManagerIds.includes(u.id);
+                return (
+                  <button
+                    key={u.id}
+                    type="button"
+                    onClick={() =>
+                      setNewMemberManagerIds((prev) =>
+                        prev.includes(u.id) ? prev.filter((id) => id !== u.id) : [...prev, u.id]
+                      )
+                    }
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 5,
+                      padding: '5px 10px',
+                      borderRadius: 'var(--radius-full)',
+                      border: `1px solid ${active ? 'var(--gold-border)' : 'var(--border)'}`,
+                      background: active ? 'var(--gold-tint)' : 'var(--bg-subtle)',
+                      color: active ? 'var(--text-primary)' : 'var(--text-muted)',
+                      fontSize: '0.8rem',
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {active && <Check size={12} />}
+                    <span>{u.username}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <Button type="submit" variant="primary" leftIcon={<Plus size={15} />} loading={createMemberMut.isPending}>
+              {t('save')}
+            </Button>
+          </form>
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            {members.map((m) => (
+              <div key={m.id} className="mh-card" style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                    <Avatar name={m.name} size={30} tone="ink" />
+                    <span style={{ fontWeight: 700 }}>{m.name}</span>
+                  </div>
+                  <DropdownMenu
+                    items={[
+                      {
+                        label: t('delete'),
+                        icon: <Trash2 size={14} />,
+                        danger: true,
+                        onClick: () => setConfirmDeleteMember(m),
+                      },
+                    ]}
+                  />
+                </div>
+
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                  {users.map((u) => {
+                    const allowed = (m.allowed_user_ids || []).includes(u.id);
+                    return (
+                      <button
+                        key={u.id}
+                        type="button"
+                        onClick={() => toggleFamilyAccess(m, u.id)}
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 4,
+                          padding: '3px 9px',
+                          borderRadius: 'var(--radius-full)',
+                          border: `1px solid ${allowed ? 'var(--gold-border)' : 'var(--border)'}`,
+                          background: allowed ? 'var(--gold-tint)' : 'transparent',
+                          color: allowed ? 'var(--text-primary)' : 'var(--text-muted)',
+                          fontSize: '0.75rem',
+                          fontWeight: 600,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        {allowed && <Check size={11} />}
+                        <span>{u.username}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+
+        {/* Panel 2: Register User Account */}
+        <section className="mh-card" style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 16 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <UserPlus size={18} color="var(--asset)" />
+            <h2 className="type-h2">{t('username')} · {users.length}</h2>
+          </div>
+
+          <form onSubmit={handleRegisterUser} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <Input label={t('username')} value={username} onChange={(e) => setUsername(e.target.value)} required />
+            <Input label={t('password')} type="password" value={password} onChange={(e) => setPassword(e.target.value)} required />
+            <Select label={t('accountType')} value={role} onChange={(e) => setRole(e.target.value as any)}>
+              <option value="member">{t('roleMember')}</option>
+              <option value="admin">{t('roleAdmin')}</option>
+            </Select>
+            <Button type="submit" variant="primary" leftIcon={<Shield size={15} />} loading={regLoading}>
+              {t('save')}
+            </Button>
+          </form>
+
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, paddingTop: 8, borderTop: '1px solid var(--border)' }}>
+            {users.map((u) => (
+              <Badge key={u.id} tone={u.role === 'admin' ? 'gold' : 'neutral'}>
+                {u.username} · {u.role === 'admin' ? t('roleAdmin') : t('roleMember')}
+              </Badge>
+            ))}
+          </div>
+        </section>
+
+        {/* Panel 3: Business Operators */}
+        <section className="mh-card" style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <Briefcase size={18} color="var(--income)" />
+            <h2 className="type-h2">{t('operator')} ({businesses.length})</h2>
+          </div>
+
+          {businesses.map((biz) => (
+            <div key={biz.id} className="mh-card" style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div style={{ fontWeight: 700 }}>{biz.name}</div>
+              <Select value={biz.manager_id || ''} onChange={(e) => handleManagerChange(biz.id, e.target.value)}>
+                <option value="">{t('allMembers')}</option>
+                {users.map((u) => (
+                  <option key={u.id} value={u.id}>
+                    {u.username}
+                  </option>
+                ))}
+              </Select>
+            </div>
+          ))}
+        </section>
       </div>
+
+      <ConfirmDialog
+        open={Boolean(confirmDeleteMember)}
+        onClose={() => setConfirmDeleteMember(null)}
+        onConfirm={handleConfirmDeleteMember}
+        title={`${t('deleteEntryTitle')} ${confirmDeleteMember?.name || ''}`}
+        description={
+          confirmDeleteMember
+            ? `${t('deleteMemberDescPrefix')} "${confirmDeleteMember.name}"? ${t('deleteIrreversibleNote')}`
+            : t('deleteIrreversibleNote')
+        }
+        confirmLabel={t('delete')}
+        cancelLabel={t('cancel')}
+        loading={deleteMemberMut.isPending}
+      />
     </div>
   );
 }

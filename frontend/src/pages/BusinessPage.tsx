@@ -1,69 +1,148 @@
-import React, { useEffect, useState, useMemo } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import React, { useEffect, useMemo, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
-  ArrowLeft, Plus, Trash2, Briefcase, ChevronRight,
-  FileText, ArrowUpRight, ArrowDownRight,
-  Search, Printer, BookOpen, ShieldCheck,
-  CheckCircle2, Clock, Wallet, TrendingUp, Calculator,
-  UserCheck, SlidersHorizontal, LayoutGrid, Table, ChevronDown, ChevronUp
+  ArrowLeft,
+  Plus,
+  Trash2,
+  Briefcase,
+  ChevronRight,
+  Search,
+  Printer,
+  CheckCircle2,
+  Clock,
+  LayoutGrid,
+  Table as TableIcon,
+  UserCheck,
+  TrendingUp,
+  Calculator,
+  Edit3,
+  BookOpen,
+  Coins,
+  RefreshCw,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
+import { useLanguage } from '../context/LanguageContext';
 import { useIsMobile } from '../hooks/useMediaQuery';
-import { businessApi, authApi } from '../api';
-import type { Business, BusinessRecord, User, BusinessInvestment } from '../api';
-import Modal from '../components/ui/Modal';
+import { businessApi, formatApiError, type Business, type BusinessRecord } from '../api';
+import {
+  useBusinessesQuery,
+  useUsersQuery,
+  useBusinessRecordsQuery,
+  useBusinessInvestmentsQuery,
+  useCreateBusinessMutation,
+  useDeleteBusinessMutation,
+  useSaveBusinessRecordMutation,
+  useDeleteBusinessRecordMutation,
+  useSaveInvestmentMutation,
+  useDeleteInvestmentMutation,
+  prefetchBusinessDetail,
+} from '../hooks/useLedgerQueries';
+import { queryClient, queryKeys } from '../lib/queryClient';
+import {
+  exportToCSV,
+  formatDisplayDate,
+  formatINR,
+  formatRelativeTime,
+} from '../lib/format';
+import { formatPaiseINR, toPaise } from '../lib/money';
+import { isSnapshotDirty } from '../lib/dirtyState';
+import { getIstTodayIso } from '../lib/dateInput';
+import { Button, IconButton } from '../components/ui/Button';
+import {
+  AmountInput,
+  ChipSelector,
+  DatePickerWithPresets,
+  Input,
+  SearchableCombobox,
+  Select,
+} from '../components/ui/FormControls';
+import { Badge } from '../components/ui/Badge';
+import { KpiTile } from '../components/ui/KpiTile';
+import { SegmentedTabs } from '../components/ui/SegmentedTabs';
+import { DataTable, type ColumnDef } from '../components/ui/DataTable';
+import { VoucherCard } from '../components/ui/VoucherCard';
+import { Drawer } from '../components/ui/Drawer';
+import { ConfirmDialog } from '../components/ui/ConfirmDialog';
+import { DropdownMenu } from '../components/ui/DropdownMenu';
+import { InlineBanner } from '../components/ui/Banner';
+import { PageSkeleton } from '../components/ui/Skeleton';
+import { BarComparisonChart, WaterfallChart } from '../components/ui/Charts';
+import { BrandLogo } from '../components/ui/BrandLogo';
 import EmptyState from '../components/ui/EmptyState';
-import LoadingScreen from '../components/ui/LoadingScreen';
 
 type AccountantTab = 'ledger' | 'pl_statement' | 'capital' | 'ratios';
 
 export default function BusinessPage() {
-  const { user } = useAuth();
+  const { user, isAdmin } = useAuth();
   const { showToast } = useToast();
-  const navigate = useNavigate();
+  const { t, language } = useLanguage();
   const isMobile = useIsMobile();
   const [searchParams, setSearchParams] = useSearchParams();
 
-  const [businesses, setBusinesses] = useState<Business[]>([]);
-  const [allUsers, setAllUsers] = useState<User[]>([]);
-  const bizId = searchParams.get('biz');
-  const selectedBiz = bizId ? businesses.find(b => b.id === parseInt(bizId, 10)) || null : null;
-  const [records, setRecords] = useState<BusinessRecord[]>([]);
-  const [investments, setInvestments] = useState<BusinessInvestment[]>([]);
+  const bizIdParam = searchParams.get('biz');
+  const selectedBizId = bizIdParam ? parseInt(bizIdParam, 10) : null;
 
-  // Accountant Workspace Controls
+  const businessesQ = useBusinessesQuery();
+  const usersQ = useUsersQuery();
+  const recordsQ = useBusinessRecordsQuery(selectedBizId);
+  const investmentsQ = useBusinessInvestmentsQuery(selectedBizId);
+
+  const businesses = businessesQ.data || [];
+  const allUsers = usersQ.data || [];
+  const currentBiz = selectedBizId
+    ? businesses.find((b) => b.id === selectedBizId) || null
+    : null;
+  const records = recordsQ.data || [];
+  const investments = investmentsQ.data || [];
+
+  // Mutations
+  const createBizMut = useCreateBusinessMutation();
+  const deleteBizMut = useDeleteBusinessMutation();
+  const saveRecordMut = useSaveBusinessRecordMutation(selectedBizId || 0);
+  const deleteRecordMut = useDeleteBusinessRecordMutation(selectedBizId || 0);
+  const saveInvMut = useSaveInvestmentMutation(selectedBizId || 0);
+  const deleteInvMut = useDeleteInvestmentMutation(selectedBizId || 0);
+
+  // Controls
   const [activeTab, setActiveTab] = useState<AccountantTab>('ledger');
   const [searchQuery, setSearchQuery] = useState('');
-  const [periodFilter, setPeriodFilter] = useState<'all' | '30days' | '6months' | 'fy_current' | 'fy_prev'>('all');
-  const [viewMode, setViewMode] = useState<'cards' | 'table'>(() => {
-    if (typeof window !== 'undefined' && window.innerWidth <= 768) return 'cards';
-    return 'table';
-  });
-
-  const [showKpiSummary, setShowKpiSummary] = useState(true);
+  const [periodFilter, setPeriodFilter] = useState<
+    'all' | '30days' | '6months' | 'fy_current' | 'fy_prev'
+  >('all');
+  const [viewMode, setViewMode] = useState<'cards' | 'table'>(() =>
+    typeof window !== 'undefined' && window.innerWidth < 768 ? 'cards' : 'table'
+  );
 
   useEffect(() => {
     setViewMode(isMobile ? 'cards' : 'table');
   }, [isMobile]);
 
-  // Modal states
-  const [showBizModal, setShowBizModal] = useState(false);
-  const [showRecordModal, setShowRecordModal] = useState(false);
-  const [showInvModal, setShowInvModal] = useState(false);
-  const [showAddColumnModal, setShowAddColumnModal] = useState(false);
-  const [actionLoading, setActionLoading] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [detailLoading, setDetailLoading] = useState(false);
+  // Drawers & Dialogs
+  const [showBizDrawer, setShowBizDrawer] = useState(false);
+  const [showRecordDrawer, setShowRecordDrawer] = useState(false);
+  const [inspectRecord, setInspectRecord] = useState<
+    (BusinessRecord & { profit: number; margin: number; voucher: string; particulars: string; mode: string; status: string }) | null
+  >(null);
+  const [showInvDrawer, setShowInvDrawer] = useState(false);
+  const [showAddColumnDrawer, setShowAddColumnDrawer] = useState(false);
+  const [confirmDeleteBiz, setConfirmDeleteBiz] = useState<Business | null>(null);
+  const [confirmDeleteRecId, setConfirmDeleteRecId] = useState<number | null>(null);
+  const [confirmDeleteInvId, setConfirmDeleteInvId] = useState<number | null>(null);
+  const [showDiscardConfirm, setShowDiscardConfirm] = useState<(() => void) | null>(null);
+  const [recordError, setRecordError] = useState<string | null>(null);
+  const [invError, setInvError] = useState<string | null>(null);
 
-  // Business create form
+  // Create business state
   const [bizName, setBizName] = useState('');
   const [bizDesc, setBizDesc] = useState('');
   const [bizManagerId, setBizManagerId] = useState('');
+  const [initialBizSnap, setInitialBizSnap] = useState<Record<string, unknown> | null>(null);
+  const [bizError, setBizError] = useState<string | null>(null);
 
-  // Record / Voucher Form State
+  // Voucher form state
   const [editingRecordId, setEditingRecordId] = useState<number | null>(null);
-  const [bizDate, setBizDate] = useState(new Date().toISOString().split('T')[0]);
+  const [bizDate, setBizDate] = useState(() => getIstTodayIso());
   const [bizVoucherNo, setBizVoucherNo] = useState('');
   const [bizParticulars, setBizParticulars] = useState('');
   const [bizPaymentMode, setBizPaymentMode] = useState('રોકડ (Cash)');
@@ -73,306 +152,74 @@ export default function BusinessPage() {
   const [bizExpenses, setBizExpenses] = useState('');
   const [customFields, setCustomFields] = useState<{ key: string; value: string }[]>([]);
   const [globalCustomValues, setGlobalCustomValues] = useState<Record<string, string>>({});
+  const [initialRecordSnap, setInitialRecordSnap] = useState<Record<string, unknown> | null>(null);
   const [newFieldName, setNewFieldName] = useState('');
   const [newFieldValue, setNewFieldValue] = useState('');
   const [newGlobalColumnName, setNewGlobalColumnName] = useState('');
+  const [colSaving, setColSaving] = useState(false);
 
-  // Investment Form State
+  // Investment form state
   const [invPersonName, setInvPersonName] = useState('');
-  const [invDate, setInvDate] = useState(new Date().toISOString().split('T')[0]);
+  const [invDate, setInvDate] = useState(() => getIstTodayIso());
   const [invAmount, setInvAmount] = useState('');
-  const [invType, setInvType] = useState<"INVESTMENT" | "WITHDRAWAL">("INVESTMENT");
+  const [invType, setInvType] = useState<'INVESTMENT' | 'WITHDRAWAL'>('INVESTMENT');
+  const [initialInvSnap, setInitialInvSnap] = useState<Record<string, unknown> | null>(null);
 
-  useEffect(() => {
-    const loadData = async () => {
-      try {
-        const [bizList, uList] = await Promise.all([
-          businessApi.list(),
-          authApi.getUsers().catch(() => [] as User[]),
-        ]);
-        setBusinesses(bizList);
-        setAllUsers(uList);
-      } catch (err) {
-        console.error('Failed to load businesses', err);
-      } finally {
-        setLoading(false);
-      }
-    };
-    loadData();
-  }, []);
+  const isBizDirty = useMemo(
+    () => isSnapshotDirty(initialBizSnap, { name: bizName, desc: bizDesc, managerId: bizManagerId }),
+    [initialBizSnap, bizName, bizDesc, bizManagerId]
+  );
 
-  useEffect(() => {
-    if (!selectedBiz) {
-      setRecords([]);
-      setInvestments([]);
-      return;
-    }
-    const fetchRecords = async () => {
-      setDetailLoading(true);
-      try {
-        const [list, invList] = await Promise.all([
-          businessApi.getRecords(selectedBiz.id),
-          businessApi.getInvestments(selectedBiz.id),
-        ]);
-        setRecords(list);
-        setInvestments(invList);
-      } catch (err) {
-        console.error('Failed to load records', err);
-      } finally {
-        setDetailLoading(false);
-      }
-    };
-    fetchRecords();
-  }, [selectedBiz]);
+  const isVoucherDirty = useMemo(
+    () =>
+      isSnapshotDirty(
+        initialRecordSnap,
+        {
+          date: bizDate,
+          voucherNo: bizVoucherNo,
+          particulars: bizParticulars,
+          paymentMode: bizPaymentMode,
+          status: bizStatus,
+          revenue: bizRevenue,
+          cost: bizCost,
+          expenses: bizExpenses,
+          customFields,
+          globalCustomValues,
+        },
+        { ignoreKeys: ['voucherNo'], numericKeys: ['revenue', 'cost', 'expenses'] }
+      ),
+    [
+      initialRecordSnap,
+      bizDate,
+      bizVoucherNo,
+      bizParticulars,
+      bizPaymentMode,
+      bizStatus,
+      bizRevenue,
+      bizCost,
+      bizExpenses,
+      customFields,
+      globalCustomValues,
+    ]
+  );
 
+  const isInvDirty = useMemo(
+    () =>
+      isSnapshotDirty(
+        initialInvSnap,
+        { personName: invPersonName, date: invDate, amount: invAmount, type: invType },
+        { numericKeys: ['amount'] }
+      ),
+    [initialInvSnap, invPersonName, invDate, invAmount, invType]
+  );
+
+  const canManage = isAdmin || currentBiz?.manager_id === user?.id;
   const selectBiz = (b: Business) => setSearchParams({ biz: b.id.toString() });
   const clearBiz = () => setSearchParams({});
 
-  const canManage = user?.role === 'admin' || selectedBiz?.manager_id === user?.id;
-  const currentBiz = selectedBiz ? businesses.find(b => b.id === selectedBiz.id) || selectedBiz : null;
-
-  // Handlers
-  const handleCreateBusiness = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!bizName.trim()) return;
-    if (user?.role !== 'admin') {
-      showToast('માત્ર એડમિન જ નવો ધંધો ઉમેરી શકે છે.', 'error');
-      return;
-    }
-    setActionLoading(true);
-    try {
-      const parsedManagerId = bizManagerId ? parseInt(bizManagerId) : undefined;
-      const newBiz = await businessApi.create(bizName.trim(), bizDesc.trim(), parsedManagerId);
-      setBusinesses(prev => [...prev, newBiz]);
-      selectBiz(newBiz);
-      setBizName('');
-      setBizDesc('');
-      setBizManagerId('');
-      setShowBizModal(false);
-      showToast(`ધંધો "${newBiz.name}" સફળતાપૂર્વક રજીસ્ટર થયો છે!`);
-    } catch (err: any) {
-      console.error(err);
-      showToast(err.response?.data?.detail || 'નવો ધંધો ઉમેરવામાં ભૂલ આવી છે.', 'error');
-    } finally {
-      setActionLoading(false);
-    }
-  };
-
-  const handleDeleteBusiness = async (id: number, e: React.MouseEvent) => {
-    e.stopPropagation();
-    if (!window.confirm('શું તમે આ ધંધાની વિગતો અને તેના તમામ માસિક પત્રકો કાયમ માટે કાઢી નાખવા માંગો છો?')) return;
-    try {
-      await businessApi.delete(id);
-      setBusinesses(prev => prev.filter(b => b.id !== id));
-      if (selectedBiz?.id === id) clearBiz();
-      showToast('ધંધાની ખાતાવહી કાઢી નાખવામાં આવી છે.');
-    } catch (err: any) {
-      console.error(err);
-      showToast(err.response?.data?.detail || 'ધંધો કાઢી નાખવામાં ભૂલ આવી છે.', 'error');
-    }
-  };
-
-  const handleOpenAddRecord = () => {
-    setEditingRecordId(null);
-    setBizDate(new Date().toISOString().split('T')[0]);
-    setBizVoucherNo(`VCH-${Math.floor(1000 + Math.random() * 9000)}`);
-    setBizParticulars('');
-    setBizPaymentMode('રોકડ (Cash)');
-    setBizStatus('ચૂકવેલ');
-    setBizRevenue('');
-    setBizCost('');
-    setBizExpenses('');
-    setCustomFields([]);
-    setGlobalCustomValues({});
-    setShowRecordModal(true);
-  };
-
-  const handleOpenEditRecord = (rec: BusinessRecord) => {
-    setEditingRecordId(rec.id);
-    setBizDate(rec.date);
-    setBizRevenue(rec.revenue.toString());
-    setBizCost(rec.cost.toString());
-    setBizExpenses(rec.expenses.toString());
-    
-    // Extract accountant fields from custom_data
-    const cData = rec.custom_data || {};
-    setBizVoucherNo(cData.voucher_no || `VCH-${rec.id}`);
-    setBizParticulars(cData.particulars || '');
-    setBizPaymentMode(cData.payment_mode || 'રોકડ (Cash)');
-    setBizStatus(cData.status === 'બાકી' ? 'બાકી' : 'ચૂકવેલ');
-
-    // Extract global custom columns
-    const globals: Record<string, string> = {};
-    if (currentBiz?.custom_columns) {
-      currentBiz.custom_columns.forEach(col => {
-        if (cData[col] !== undefined) {
-          globals[col] = String(cData[col]);
-        }
-      });
-    }
-    setGlobalCustomValues(globals);
-
-    // Extract other custom fields
-    const reservedKeys = new Set(['voucher_no', 'particulars', 'payment_mode', 'status', ...(currentBiz?.custom_columns || [])]);
-    const extras: { key: string; value: string }[] = [];
-    Object.keys(cData).forEach(key => {
-      if (!reservedKeys.has(key)) {
-        extras.push({ key, value: String(cData[key]) });
-      }
-    });
-    setCustomFields(extras);
-    setShowRecordModal(true);
-  };
-
-  const handleDeleteRecord = async (recordId: number) => {
-    if (!window.confirm('શું તમે આ ખાતાવહી એન્ટ્રી કાયમ માટે કાઢી નાખવા માંગો છો?')) return;
-    try {
-      await businessApi.deleteRecord(recordId);
-      setRecords(prev => prev.filter(r => r.id !== recordId));
-      showToast('વાઉચર એન્ટ્રી કાઢી નાખવામાં આવી છે.');
-    } catch (err: any) {
-      console.error(err);
-      showToast(err.response?.data?.detail || 'એન્ટ્રી કાઢી નાખવામાં ભૂલ આવી છે.', 'error');
-    }
-  };
-
-  const handleAddCustomField = () => {
-    if (!newFieldName.trim() || !newFieldValue.trim()) return;
-    setCustomFields(prev => [...prev, { key: newFieldName.trim(), value: newFieldValue.trim() }]);
-    setNewFieldName('');
-    setNewFieldValue('');
-  };
-
-  const handleRemoveCustomField = (index: number) => {
-    setCustomFields(prev => prev.filter((_, i) => i !== index));
-  };
-
-  const handleAddGlobalColumn = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedBiz || !newGlobalColumnName.trim()) return;
-    setActionLoading(true);
-    try {
-      const updatedColumns = [...(selectedBiz.custom_columns || []), newGlobalColumnName.trim()];
-      const updatedBiz = await businessApi.updateColumns(selectedBiz.id, updatedColumns);
-      setBusinesses(prev => prev.map(b => b.id === updatedBiz.id ? updatedBiz : b));
-      setSearchParams({ biz: updatedBiz.id.toString() });
-      setShowAddColumnModal(false);
-      setNewGlobalColumnName('');
-      showToast('નવી ખાતાવહી કોલમ સફળતાપૂર્વક ઉમેરવામાં આવી!');
-    } catch (err) {
-      console.error(err);
-      showToast('કોલમ ઉમેરવામાં ભૂલ આવી.', 'error');
-    } finally {
-      setActionLoading(false);
-    }
-  };
-
-  const handleSaveBusinessRecord = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedBiz) return;
-    setActionLoading(true);
-    try {
-      const revVal = parseFloat(bizRevenue) || 0;
-      const costVal = parseFloat(bizCost) || 0;
-      const expVal = parseFloat(bizExpenses) || 0;
-      
-      const customDataObj: Record<string, any> = {
-        voucher_no: bizVoucherNo.trim() || `VCH-${Math.floor(1000 + Math.random() * 9000)}`,
-        particulars: bizParticulars.trim(),
-        payment_mode: bizPaymentMode,
-        status: bizStatus,
-      };
-
-      if (selectedBiz.custom_columns) {
-        selectedBiz.custom_columns.forEach(col => {
-          const val = globalCustomValues[col]?.trim();
-          if (val) {
-            const numVal = parseFloat(val);
-            customDataObj[col] = isNaN(numVal) ? val : numVal;
-          }
-        });
-      }
-      customFields.forEach(field => {
-        const key = field.key.trim();
-        if (key) {
-          const numVal = parseFloat(field.value);
-          customDataObj[key] = isNaN(numVal) ? field.value : numVal;
-        }
-      });
-
-      const updatedRecord = await businessApi.saveRecord({
-        business_id: selectedBiz.id,
-        date: bizDate,
-        cost: costVal,
-        revenue: revVal,
-        expenses: expVal,
-        custom_data: customDataObj,
-      });
-
-      setRecords(prev => {
-        const index = prev.findIndex(r => r.date === bizDate || r.id === updatedRecord.id);
-        if (index > -1) {
-          const updated = [...prev];
-          updated[index] = updatedRecord;
-          return updated;
-        }
-        return [updatedRecord, ...prev].sort((a, b) => b.date.localeCompare(a.date));
-      });
-
-      setShowRecordModal(false);
-      showToast('વાઉચર એન્ટ્રી સફળતાપૂર્વક નોંધાઈ છે!');
-    } catch (err: any) {
-      console.error(err);
-      showToast(err.response?.data?.detail || 'માસિક પત્રક સાચવવામાં નિષ્ફળતા મળી.', 'error');
-    } finally {
-      setActionLoading(false);
-    }
-  };
-
-  const handleAddInvestment = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedBiz) return;
-    setActionLoading(true);
-    try {
-      const amtVal = parseFloat(invAmount) || 0;
-      if (amtVal <= 0) throw new Error('રકમ શૂન્ય કરતાં વધુ હોવી જોઈએ.');
-
-      const newInv = await businessApi.saveInvestment({
-        business_id: selectedBiz.id,
-        person_name: invPersonName.trim(),
-        date: invDate,
-        amount: amtVal,
-        type: invType,
-      });
-
-      setInvestments(prev => [newInv, ...prev].sort((a, b) => b.date.localeCompare(a.date)));
-      setInvPersonName('');
-      setInvAmount('');
-      setShowInvModal(false);
-      showToast('રોકાણ / ઉપાડ નોંધ સફળતાપૂર્વક ઉમેરવામાં આવી!');
-    } catch (err: any) {
-      console.error(err);
-      showToast(err.message || 'માહિતી સાચવવામાં નિષ્ફળતા મળી.', 'error');
-    } finally {
-      setActionLoading(false);
-    }
-  };
-
-  const handleDeleteInvestment = async (id: number) => {
-    if (!window.confirm('શું તમે ખરેખર આ મૂડી નોંધ કાઢી નાખવા માંગો છો?')) return;
-    try {
-      await businessApi.deleteInvestment(id);
-      setInvestments(investments.filter(i => i.id !== id));
-      showToast('મૂડી નોંધ કાઢી નાખવામાં આવી છે.');
-    } catch (err) {
-      console.error(err);
-      showToast('નોંધ કાઢી નાખવામાં ભૂલ આવી છે.', 'error');
-    }
-  };
-
-  // Filtered & Processed records for accounting
-  const filteredRecords = useMemo(() => {
-    let result = records.map(rec => {
+  // Processed records
+  const processedRecords = useMemo(() => {
+    let result = records.map((rec) => {
       const profit = rec.revenue - (rec.cost + rec.expenses);
       const margin = rec.revenue > 0 ? (profit / rec.revenue) * 100 : 0;
       const voucher = rec.custom_data?.voucher_no || `VCH-${rec.id}`;
@@ -388,38 +235,34 @@ export default function BusinessPage() {
         particulars,
         mode,
         status,
-        displayDate: new Date(rec.date).toLocaleDateString('gu-IN', { day: '2-digit', month: 'short', year: 'numeric' }),
       };
     });
 
-    // Period filter
     const now = new Date();
     if (periodFilter === '30days') {
-      const thirtyDaysAgo = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
-      result = result.filter(r => new Date(r.date) >= thirtyDaysAgo);
+      const d30 = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
+      result = result.filter((r) => new Date(r.date) >= d30);
     } else if (periodFilter === '6months') {
-      const sixMonthsAgo = new Date(now.getFullYear(), now.getMonth() - 6, 1);
-      result = result.filter(r => new Date(r.date) >= sixMonthsAgo);
+      const m6 = new Date(now.getFullYear(), now.getMonth() - 6, 1);
+      result = result.filter((r) => new Date(r.date) >= m6);
     } else if (periodFilter === 'fy_current') {
-      // Indian FY starts April 1
       const startYear = now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1;
       const fyStart = new Date(startYear, 3, 1);
-      result = result.filter(r => new Date(r.date) >= fyStart);
+      result = result.filter((r) => new Date(r.date) >= fyStart);
     } else if (periodFilter === 'fy_prev') {
       const startYear = (now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1) - 1;
       const fyStart = new Date(startYear, 3, 1);
       const fyEnd = new Date(startYear + 1, 2, 31, 23, 59, 59);
-      result = result.filter(r => {
+      result = result.filter((r) => {
         const d = new Date(r.date);
         return d >= fyStart && d <= fyEnd;
       });
     }
 
-    // Search query filter
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase().trim();
-      result = result.filter(r => {
-        return (
+      result = result.filter(
+        (r) =>
           r.voucher.toLowerCase().includes(q) ||
           r.particulars.toLowerCase().includes(q) ||
           r.mode.toLowerCase().includes(q) ||
@@ -427,35 +270,40 @@ export default function BusinessPage() {
           r.date.includes(q) ||
           r.revenue.toString().includes(q) ||
           r.cost.toString().includes(q)
-        );
-      });
+      );
     }
 
     return result;
   }, [records, periodFilter, searchQuery]);
 
-  // Aggregate Calculations
-  const totalRev = filteredRecords.reduce((sum, item) => sum + item.revenue, 0);
-  const totalPurchases = filteredRecords.reduce((sum, item) => sum + item.cost, 0);
-  const totalOperatingExp = filteredRecords.reduce((sum, item) => sum + item.expenses, 0);
+  // Aggregate metrics (unchanged business math)
+  const totalRev = processedRecords.reduce((s, r) => s + r.revenue, 0);
+  const totalPurchases = processedRecords.reduce((s, r) => s + r.cost, 0);
+  const totalOperatingExp = processedRecords.reduce((s, r) => s + r.expenses, 0);
   const grossProfit = totalRev - totalPurchases;
   const grossMargin = totalRev > 0 ? (grossProfit / totalRev) * 100 : 0;
   const netProfit = totalRev - (totalPurchases + totalOperatingExp);
   const netMargin = totalRev > 0 ? (netProfit / totalRev) * 100 : 0;
+  const opexRatio = totalRev > 0 ? (totalOperatingExp / totalRev) * 100 : 0;
+  const avgMonthlyRev = processedRecords.length > 0 ? totalRev / processedRecords.length : 0;
+  const maxMonthRevRecord =
+    processedRecords.length > 0
+      ? [...processedRecords].sort((a, b) => b.revenue - a.revenue)[0]
+      : null;
 
-  // Capital ledger calculations
-  const totalInvested = investments.filter(i => i.type === 'INVESTMENT').reduce((sum: number, i: any) => sum + i.amount, 0);
-  const totalWithdrawn = investments.filter(i => i.type === 'WITHDRAWAL').reduce((sum: number, i: any) => sum + i.amount, 0);
+  const totalInvested = investments
+    .filter((i) => i.type === 'INVESTMENT')
+    .reduce((s, i) => s + i.amount, 0);
+  const totalWithdrawn = investments
+    .filter((i) => i.type === 'WITHDRAWAL')
+    .reduce((s, i) => s + i.amount, 0);
   const netCapitalInHand = totalInvested - totalWithdrawn;
   const totalWorkingBalance = netCapitalInHand + netProfit;
 
-  // Partner summary breakdown
   const partnerBreakdown = useMemo(() => {
     const map: Record<string, { invested: number; withdrawn: number }> = {};
-    investments.forEach(inv => {
-      if (!map[inv.person_name]) {
-        map[inv.person_name] = { invested: 0, withdrawn: 0 };
-      }
+    investments.forEach((inv) => {
+      if (!map[inv.person_name]) map[inv.person_name] = { invested: 0, withdrawn: 0 };
       if (inv.type === 'INVESTMENT') map[inv.person_name].invested += inv.amount;
       else map[inv.person_name].withdrawn += inv.amount;
     });
@@ -467,1282 +315,1552 @@ export default function BusinessPage() {
     }));
   }, [investments]);
 
-  // Financial ratios & stats
-  const avgMonthlyRev = filteredRecords.length > 0 ? totalRev / filteredRecords.length : 0;
-  const maxMonthRevRecord = filteredRecords.length > 0 
-    ? [...filteredRecords].sort((a, b) => b.revenue - a.revenue)[0] 
-    : null;
-  const opexRatio = totalRev > 0 ? (totalOperatingExp / totalRev) * 100 : 0;
+  const sparklineSales = useMemo(
+    () => [...processedRecords].reverse().slice(-8).map((r) => r.revenue),
+    [processedRecords]
+  );
+  const sparklineProfit = useMemo(
+    () => [...processedRecords].reverse().slice(-8).map((r) => r.profit),
+    [processedRecords]
+  );
 
-  // Live calculator for Modal
+  // Handlers
+  const openAddBusinessDrawer = () => {
+    setBizName('');
+    setBizDesc('');
+    setBizManagerId('');
+    setBizError(null);
+    setInitialBizSnap({ name: '', desc: '', managerId: '' });
+    setShowBizDrawer(true);
+  };
+
+  const submitCreateBusiness = async () => {
+    if (!isAdmin) return;
+    if (!bizName.trim()) {
+      setBizError(t('requiredField'));
+      return;
+    }
+    setBizError(null);
+    try {
+      const created = await createBizMut.mutateAsync({
+        name: bizName.trim(),
+        description: bizDesc.trim() || undefined,
+        manager_id: bizManagerId ? parseInt(bizManagerId, 10) : undefined,
+      });
+      setBizName('');
+      setBizDesc('');
+      setBizManagerId('');
+      setInitialBizSnap(null);
+      setShowBizDrawer(false);
+      selectBiz(created);
+      showToast(`${created.name} ${t('savedLabel')}`);
+    } catch (err: any) {
+      const msg = formatApiError(err, t);
+      setBizError(msg);
+      showToast(msg, 'error', { retryLabel: t('retry'), onRetry: () => void submitCreateBusiness() });
+    }
+  };
+
+  const handleCreateBusiness = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitCreateBusiness();
+  };
+
+  const requestCloseBizDrawer = () => {
+    if (isBizDirty && !createBizMut.isPending) {
+      setShowDiscardConfirm(() => () => {
+        setInitialBizSnap(null);
+        setBizError(null);
+        setShowBizDrawer(false);
+      });
+      return;
+    }
+    setInitialBizSnap(null);
+    setBizError(null);
+    setShowBizDrawer(false);
+  };
+
+  const handleConfirmDeleteBiz = async () => {
+    if (!confirmDeleteBiz) return;
+    const removedName = confirmDeleteBiz.name;
+    try {
+      await deleteBizMut.mutateAsync(confirmDeleteBiz.id);
+      if (selectedBizId === confirmDeleteBiz.id) clearBiz();
+      setConfirmDeleteBiz(null);
+      showToast(`${removedName} — ${t('delete')}`);
+    } catch (err: any) {
+      showToast(formatApiError(err, t), 'error');
+    }
+  };
+
+  const handleOpenAddRecord = () => {
+    const today = getIstTodayIso();
+    const vNo = `VCH-${Math.floor(1000 + Math.random() * 9000)}`;
+    setEditingRecordId(null);
+    setBizDate(today);
+    setBizVoucherNo(vNo);
+    setBizParticulars('');
+    setBizPaymentMode('રોકડ (Cash)');
+    setBizStatus('ચૂકવેલ');
+    setBizRevenue('');
+    setBizCost('');
+    setBizExpenses('');
+    setCustomFields([]);
+    setGlobalCustomValues({});
+    setInitialRecordSnap({
+      date: today,
+      voucherNo: vNo,
+      particulars: '',
+      paymentMode: 'રોકડ (Cash)',
+      status: 'ચૂકવેલ',
+      revenue: '',
+      cost: '',
+      expenses: '',
+      customFields: [],
+      globalCustomValues: {},
+    });
+    setRecordError(null);
+    setShowRecordDrawer(true);
+  };
+
+  const handleOpenEditRecord = (rec: BusinessRecord) => {
+    const cData = rec.custom_data || {};
+    const vNo = cData.voucher_no || `VCH-${rec.id}`;
+    const part = cData.particulars || '';
+    const mode = cData.payment_mode || 'રોકડ (Cash)';
+    const st: 'ચૂકવેલ' | 'બાકી' = cData.status === 'બાકી' ? 'બાકી' : 'ચૂકવેલ';
+    const revStr = rec.revenue ? rec.revenue.toString() : '';
+    const costStr = rec.cost ? rec.cost.toString() : '';
+    const expStr = rec.expenses ? rec.expenses.toString() : '';
+
+    const globals: Record<string, string> = {};
+    currentBiz?.custom_columns?.forEach((col) => {
+      if (cData[col] !== undefined) globals[col] = String(cData[col]);
+    });
+
+    const reserved = new Set([
+      'voucher_no',
+      'particulars',
+      'payment_mode',
+      'status',
+      ...(currentBiz?.custom_columns || []),
+    ]);
+    const extras: { key: string; value: string }[] = [];
+    Object.keys(cData).forEach((k) => {
+      if (!reserved.has(k)) extras.push({ key: k, value: String(cData[k]) });
+    });
+
+    setEditingRecordId(rec.id);
+    setBizDate(rec.date);
+    setBizRevenue(revStr);
+    setBizCost(costStr);
+    setBizExpenses(expStr);
+    setBizVoucherNo(vNo);
+    setBizParticulars(part);
+    setBizPaymentMode(mode);
+    setBizStatus(st);
+    setGlobalCustomValues(globals);
+    setCustomFields(extras);
+    setInitialRecordSnap({
+      date: rec.date,
+      voucherNo: vNo,
+      particulars: part,
+      paymentMode: mode,
+      status: st,
+      revenue: revStr,
+      cost: costStr,
+      expenses: expStr,
+      customFields: extras,
+      globalCustomValues: globals,
+    });
+    setRecordError(null);
+    setShowRecordDrawer(true);
+  };
+
+  const handleSaveRecord = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!currentBiz) return;
+
+    if (!bizDate) {
+      setRecordError(t('requiredField'));
+      return;
+    }
+
+    const revPaise = toPaise(bizRevenue || '0');
+    const costPaise = toPaise(bizCost || '0');
+    const expPaise = toPaise(bizExpenses || '0');
+    if (revPaise === 0 && costPaise === 0 && expPaise === 0) {
+      setRecordError(t('amountInvalid'));
+      return;
+    }
+    setRecordError(null);
+
+    const customDataObj: Record<string, any> = {
+      voucher_no: bizVoucherNo.trim() || `VCH-${Math.floor(1000 + Math.random() * 9000)}`,
+      particulars: bizParticulars.trim(),
+      payment_mode: bizPaymentMode,
+      status: bizStatus,
+    };
+
+    currentBiz.custom_columns?.forEach((col) => {
+      const val = globalCustomValues[col]?.trim();
+      if (val) {
+        const num = parseFloat(val);
+        customDataObj[col] = Number.isNaN(num) ? val : num;
+      }
+    });
+    customFields.forEach((f) => {
+      const k = f.key.trim();
+      if (k) {
+        const num = parseFloat(f.value);
+        customDataObj[k] = Number.isNaN(num) ? f.value : num;
+      }
+    });
+
+    try {
+      const savedVNo = String(customDataObj.voucher_no);
+      const netProfitPaise = revPaise - (costPaise + expPaise);
+      await saveRecordMut.mutateAsync({
+        business_id: currentBiz.id,
+        date: bizDate,
+        cost: costPaise / 100,
+        revenue: revPaise / 100,
+        expenses: expPaise / 100,
+        custom_data: customDataObj,
+      });
+      setInitialRecordSnap(null);
+      setShowRecordDrawer(false);
+      showToast(`${savedVNo} ${t('savedLabel')} · ${formatPaiseINR(netProfitPaise, { showSign: true })}`);
+    } catch (err: any) {
+      const msg = formatApiError(err, t);
+      setRecordError(msg);
+      showToast(msg, 'error', { retryLabel: t('retry'), onRetry: () => void handleSaveRecord() });
+    }
+  };
+
+  const handleConfirmDeleteRecord = async () => {
+    if (!confirmDeleteRecId || !currentBiz) return;
+    const deletedBackup = records.find((r) => r.id === confirmDeleteRecId);
+    const deletedProc = processedRecords.find((r) => r.id === confirmDeleteRecId);
+    try {
+      await deleteRecordMut.mutateAsync(confirmDeleteRecId);
+      setConfirmDeleteRecId(null);
+      if (inspectRecord?.id === confirmDeleteRecId) setInspectRecord(null);
+      showToast(
+        `${deletedProc?.voucher || t('colVoucher')} (${formatPaiseINR(toPaise(deletedProc?.revenue || deletedProc?.cost || deletedProc?.expenses || 0))}) — ${t('delete')}`,
+        'success',
+        deletedBackup
+          ? {
+              actionLabel: t('undo'),
+              onAction: async () => {
+                await saveRecordMut.mutateAsync({
+                  business_id: currentBiz.id,
+                  date: deletedBackup.date,
+                  cost: deletedBackup.cost,
+                  revenue: deletedBackup.revenue,
+                  expenses: deletedBackup.expenses,
+                  custom_data: deletedBackup.custom_data,
+                });
+              },
+            }
+          : undefined
+      );
+    } catch (err: any) {
+      showToast(formatApiError(err, t), 'error');
+    }
+  };
+
+  const openNewInvDrawer = () => {
+    const today = getIstTodayIso();
+    setInvPersonName('');
+    setInvDate(today);
+    setInvAmount('');
+    setInvType('INVESTMENT');
+    setInvError(null);
+    setInitialInvSnap({ personName: '', date: today, amount: '', type: 'INVESTMENT' });
+    setShowInvDrawer(true);
+  };
+
+  const requestCloseInvDrawer = () => {
+    if (isInvDirty && !saveInvMut.isPending) {
+      setShowDiscardConfirm(() => () => {
+        setInitialInvSnap(null);
+        setInvError(null);
+        setShowInvDrawer(false);
+      });
+      return;
+    }
+    setInitialInvSnap(null);
+    setInvError(null);
+    setShowInvDrawer(false);
+  };
+
+  const handleAddGlobalColumn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentBiz || !newGlobalColumnName.trim()) return;
+    setColSaving(true);
+    try {
+      const updatedCols = [...(currentBiz.custom_columns || []), newGlobalColumnName.trim()];
+      const updatedBiz = await businessApi.updateColumns(currentBiz.id, updatedCols);
+      queryClient.setQueryData<Business[]>(queryKeys.businesses, (old) =>
+        (old || []).map((b) => (b.id === updatedBiz.id ? updatedBiz : b))
+      );
+      setShowAddColumnDrawer(false);
+      setNewGlobalColumnName('');
+      showToast(`${updatedCols[updatedCols.length - 1]} ✓`);
+    } catch {
+      showToast(t('errorRetry'), 'error');
+    } finally {
+      setColSaving(false);
+    }
+  };
+
+  const handleSaveInvestment = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!currentBiz) return;
+    const amtPaise = toPaise(invAmount || '0');
+    if (!invPersonName.trim()) {
+      setInvError(t('requiredField'));
+      return;
+    }
+    if (amtPaise <= 0) {
+      setInvError(t('amountInvalid'));
+      return;
+    }
+    setInvError(null);
+    try {
+      await saveInvMut.mutateAsync({
+        business_id: currentBiz.id,
+        person_name: invPersonName.trim(),
+        date: invDate,
+        amount: amtPaise / 100,
+        type: invType,
+      });
+      setInvPersonName('');
+      setInvAmount('');
+      setInitialInvSnap(null);
+      setShowInvDrawer(false);
+      showToast(`${invPersonName.trim()} · ${formatPaiseINR(amtPaise)} ${t('savedLabel')}`);
+    } catch (err: any) {
+      const msg = formatApiError(err, t);
+      setInvError(msg);
+      showToast(msg, 'error', { retryLabel: t('retry'), onRetry: () => void handleSaveInvestment() });
+    }
+  };
+
+  const handleConfirmDeleteInv = async () => {
+    if (!confirmDeleteInvId) return;
+    const removedInv = investments.find((i) => i.id === confirmDeleteInvId);
+    try {
+      await deleteInvMut.mutateAsync(confirmDeleteInvId);
+      setConfirmDeleteInvId(null);
+      showToast(
+        removedInv
+          ? `${removedInv.person_name} (${formatPaiseINR(toPaise(removedInv.amount))}) — ${t('delete')}`
+          : t('delete')
+      );
+    } catch (err: any) {
+      showToast(formatApiError(err, t), 'error');
+    }
+  };
+
+  // Ledger table columns (8 essential default + optional columns)
+  type ProcessedRec = (typeof processedRecords)[number];
+  const ledgerColumns = useMemo<ColumnDef<ProcessedRec>[]>(() => {
+    const cols: ColumnDef<ProcessedRec>[] = [
+      {
+        key: 'date',
+        header: t('colDate'),
+        sortValue: (r) => r.date,
+        render: (r) => <span style={{ fontWeight: 600 }}>{formatDisplayDate(r.date, language)}</span>,
+        footerRender: () => <span>{t('totalsRow')}</span>,
+      },
+      {
+        key: 'voucher',
+        header: t('colVoucher'),
+        sortValue: (r) => r.voucher,
+        render: (r) => <Badge tone="neutral">{r.voucher}</Badge>,
+      },
+      {
+        key: 'particulars',
+        header: t('colParticulars'),
+        sortValue: (r) => r.particulars,
+        render: (r) => (
+          <span style={{ color: 'var(--text-secondary)', maxWidth: 220, display: 'inline-block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            {r.particulars || '—'}
+          </span>
+        ),
+      },
+      {
+        key: 'revenue',
+        header: t('colSales'),
+        align: 'right',
+        sortValue: (r) => r.revenue,
+        render: (r) => (
+          <span className="amt-cell text-credit" style={{ fontWeight: 600 }}>
+            {r.revenue > 0 ? formatPaiseINR(toPaise(r.revenue)) : '–'}
+          </span>
+        ),
+        footerRender: (rows) => (
+          <span className="amt-cell text-credit">
+            {formatPaiseINR(rows.reduce((s, r) => s + toPaise(r.revenue), 0))}
+          </span>
+        ),
+      },
+      {
+        key: 'cost',
+        header: t('colPurchase'),
+        align: 'right',
+        sortValue: (r) => r.cost,
+        render: (r) => (
+          <span className="amt-cell">
+            {r.cost > 0 ? formatPaiseINR(toPaise(r.cost)) : '–'}
+          </span>
+        ),
+        footerRender: (rows) => (
+          <span className="amt-cell">{formatPaiseINR(rows.reduce((s, r) => s + toPaise(r.cost), 0))}</span>
+        ),
+      },
+      {
+        key: 'expenses',
+        header: t('colExpense'),
+        align: 'right',
+        sortValue: (r) => r.expenses,
+        render: (r) => (
+          <span className="amt-cell text-debit">
+            {r.expenses > 0 ? formatPaiseINR(toPaise(r.expenses)) : '–'}
+          </span>
+        ),
+        footerRender: (rows) => (
+          <span className="amt-cell text-debit">
+            {formatPaiseINR(rows.reduce((s, r) => s + toPaise(r.expenses), 0))}
+          </span>
+        ),
+      },
+      {
+        key: 'profit',
+        header: t('colNetProfit'),
+        align: 'right',
+        sortValue: (r) => r.profit,
+        render: (r) => (
+          <span
+            className="amt-cell"
+            style={{ fontWeight: 700, color: r.profit >= 0 ? 'var(--income)' : 'var(--expense)' }}
+          >
+            {formatPaiseINR(toPaise(r.profit), { showSign: true })}
+          </span>
+        ),
+        footerRender: (rows) => {
+          const sumPaise = rows.reduce((s, r) => s + toPaise(r.profit), 0);
+          return (
+            <span className="amt-cell" style={{ color: sumPaise >= 0 ? 'var(--income)' : 'var(--expense)' }}>
+              {formatPaiseINR(sumPaise, { showSign: true })}
+            </span>
+          );
+        },
+      },
+      {
+        key: 'mode',
+        header: t('colMode'),
+        defaultHidden: true,
+        render: (r) => <span className="type-caption">{r.mode}</span>,
+      },
+      ...(currentBiz?.custom_columns || []).map(
+        (col): ColumnDef<ProcessedRec> => ({
+          key: `custom-${col}`,
+          header: col,
+          align: 'right',
+          defaultHidden: true,
+          render: (r) => (
+            <span className="tabular-nums">
+              {r.custom_data?.[col] !== undefined ? String(r.custom_data[col]) : '—'}
+            </span>
+          ),
+        })
+      ),
+      {
+        key: 'status',
+        header: t('colStatus'),
+        sortValue: (r) => r.status,
+        render: (r) => {
+          const verified = r.status === 'ચૂકવેલ';
+          return (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <Badge tone={verified ? 'income' : 'liability'}>
+                {verified ? <CheckCircle2 size={12} /> : <Clock size={12} />}
+                {verified ? t('statusPaid') : t('statusPending')}
+              </Badge>
+              {canManage && (
+                <DropdownMenu
+                  items={[
+                    {
+                      label: t('edit'),
+                      icon: <Edit3 size={14} />,
+                      onClick: () => handleOpenEditRecord(r),
+                    },
+                    {
+                      label: t('delete'),
+                      icon: <Trash2 size={14} />,
+                      danger: true,
+                      onClick: () => setConfirmDeleteRecId(r.id),
+                    },
+                  ]}
+                />
+              )}
+            </div>
+          );
+        },
+      },
+    ];
+    return cols;
+  }, [t, language, currentBiz?.custom_columns, canManage]);
+
   const modalRevNum = parseFloat(bizRevenue) || 0;
   const modalCostNum = parseFloat(bizCost) || 0;
   const modalExpNum = parseFloat(bizExpenses) || 0;
   const modalNetProfit = modalRevNum - (modalCostNum + modalExpNum);
   const modalMargin = modalRevNum > 0 ? ((modalNetProfit / modalRevNum) * 100).toFixed(1) : '0.0';
 
-  const handlePrint = () => {
-    window.print();
-  };
+  if (businessesQ.isLoading) {
+    return <PageSkeleton cards={3} rows={4} />;
+  }
 
-  // ═══════ LOADING ═══════
-  if (loading) return <LoadingScreen />;
-
-  // ═══════ BUSINESS SELECTION PORTAL ═══════
+  // ═══════ VIEW 1: BUSINESS PORTAL ═══════
   if (!currentBiz) {
     return (
-      <div className="animate-slide-up">
-        <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px', marginBottom: '16px' }}>
-          <button className="back-navigation-btn" onClick={() => navigate('/dashboard')}>
-            <ArrowLeft size={16} />
-            <span>મુખ્ય પોર્ટલ</span>
-          </button>
-          {user?.role === 'admin' && !isMobile && (
-            <button className="btn btn-primary" onClick={() => setShowBizModal(true)}>
-              <Plus size={16} /> નવો ધંધો ઉમેરો
-            </button>
+      <div className="page-stack animate-fade-in">
+        <div className="toolbar-row">
+          <div>
+            <h1 className="type-h1">{t('businessPortalTitle')}</h1>
+            <p className="type-caption">{t('businessPortalSubtitle')}</p>
+          </div>
+          {isAdmin && (
+            <Button variant="primary" leftIcon={<Plus size={16} />} onClick={openAddBusinessDrawer}>
+              {t('addBusiness')}
+            </Button>
           )}
         </div>
 
-        <div style={{ marginBottom: '20px' }}>
-          <h2 className="section-title">વ્યવસાયિક ખાતાવહી પોર્ટલ</h2>
-          <p className="section-subtitle">
-            સત્તાવાર ઓડિટ, નફો-નુકસાન પત્રક અને દ્વિ-નોંધી ખાતાવહી સંચાલન માટે ધંધાનું નામ પસંદ કરો.
-          </p>
-        </div>
+        {businesses.length === 0 ? (
+          <div className="mh-card">
+            <EmptyState
+              icon={Briefcase}
+              message={t('noResults')}
+              actionLabel={isAdmin ? t('addBusiness') : undefined}
+              onAction={isAdmin ? openAddBusinessDrawer : undefined}
+            />
+          </div>
+        ) : (
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 310px), 1fr))',
+              gap: 16,
+            }}
+          >
+            {businesses.map((biz) => {
+              const manager = allUsers.find((u) => u.id === biz.manager_id);
+              const isMgr = biz.manager_id === user?.id;
+              return (
+                <div
+                  key={biz.id}
+                  className="mh-card mh-card-interactive"
+                  onClick={() => selectBiz(biz)}
+                  onMouseEnter={() => prefetchBusinessDetail(biz.id)}
+                  onFocus={() => prefetchBusinessDetail(biz.id)}
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={(e) => e.key === 'Enter' && selectBiz(biz)}
+                  style={{
+                    padding: 20,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    justifyContent: 'space-between',
+                    gap: 16,
+                  }}
+                >
+                  <div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <div
+                        style={{
+                          width: 42,
+                          height: 42,
+                          borderRadius: 'var(--radius-md)',
+                          background: 'var(--asset-tint)',
+                          color: 'var(--asset)',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                        }}
+                      >
+                        <Briefcase size={20} strokeWidth={1.75} />
+                      </div>
 
-        {user?.role === 'admin' && isMobile && (
-          <button className="fab" onClick={() => setShowBizModal(true)} aria-label="નવો ધંધો">
-            <Plus size={24} />
-          </button>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        {isMgr && <Badge tone="gold">{t('operator')}</Badge>}
+                        {(isAdmin || isMgr) && (
+                          <DropdownMenu
+                            items={[
+                              {
+                                label: t('openLedger'),
+                                icon: <ChevronRight size={14} />,
+                                onClick: () => selectBiz(biz),
+                              },
+                              {
+                                label: t('delete'),
+                                icon: <Trash2 size={14} />,
+                                danger: true,
+                                onClick: () => setConfirmDeleteBiz(biz),
+                              },
+                            ]}
+                          />
+                        )}
+                      </div>
+                    </div>
+
+                    <h3 className="type-h2" style={{ marginTop: 14 }}>
+                      {biz.name}
+                    </h3>
+                    <p className="type-caption" style={{ marginTop: 4, fontSize: '0.84rem' }}>
+                      {biz.description || '—'}
+                    </p>
+                  </div>
+
+                  <div
+                    style={{
+                      paddingTop: 12,
+                      borderTop: '1px solid var(--border)',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+                      <UserCheck size={14} color="var(--text-muted)" />
+                      <span>
+                        {t('operator')}: <strong>{manager ? manager.username : t('allMembers')}</strong>
+                      </span>
+                    </div>
+
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 4, color: 'var(--primary)', fontWeight: 600, fontSize: '0.84rem' }}>
+                      <span>{t('openLedger')}</span>
+                      <ChevronRight size={16} />
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         )}
 
-        <div className="layout-grid stagger-children" style={{ marginTop: '16px' }}>
-          {/* Master Consolidated Ledger Hub Card (બધા નો મિક્સ હિસાબ) */}
-          <div
-            className="glass-card-interactive"
-            style={{
-              gridColumn: '1 / -1',
-              padding: isMobile ? '14px 16px' : '20px 24px',
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              flexWrap: 'wrap',
-              gap: '14px',
-              background: 'linear-gradient(135deg, rgba(30, 58, 138, 0.2), rgba(245, 158, 11, 0.15))',
-              border: '1.5px solid rgba(245, 158, 11, 0.45)',
-              borderRadius: 'var(--radius-lg)',
-              boxShadow: '0 4px 20px rgba(0, 0, 0, 0.08)',
-              cursor: 'pointer'
+        {/* Add Business Drawer */}
+        <Drawer
+          open={showBizDrawer}
+          onClose={requestCloseBizDrawer}
+          title={t('addBusiness')}
+          maxWidth={480}
+          footer={
+            <>
+              <Button variant="secondary" onClick={requestCloseBizDrawer}>
+                {t('cancel')}
+              </Button>
+              <Button
+                type="button"
+                variant="primary"
+                loading={createBizMut.isPending}
+                onClick={() => void submitCreateBusiness()}
+              >
+                {t('save')}
+              </Button>
+            </>
+          }
+        >
+          <form
+            onSubmit={handleCreateBusiness}
+            onKeyDown={(e) => {
+              if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                e.preventDefault();
+                void submitCreateBusiness();
+              }
             }}
-            onClick={() => navigate('/dashboard/consolidated')}
-            role="button"
-            tabIndex={0}
-            onKeyDown={(e) => e.key === 'Enter' && navigate('/dashboard/consolidated')}
+            style={{ display: 'flex', flexDirection: 'column', gap: 16 }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: isMobile ? '12px' : '16px' }}>
-              <div
-                style={{
-                  width: isMobile ? '44px' : '54px',
-                  height: isMobile ? '44px' : '54px',
-                  borderRadius: 'var(--radius-md)',
-                  background: 'linear-gradient(135deg, #d97706, #b45309)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  color: '#ffffff',
-                  boxShadow: '0 4px 14px rgba(217, 119, 6, 0.4)',
-                  flexShrink: 0
-                }}
-              >
-                <BookOpen size={isMobile ? 22 : 28} />
-              </div>
-              <div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                  <h3 style={{ fontSize: isMobile ? '1.08rem' : '1.3rem', fontWeight: 800, margin: 0, color: 'var(--text-main)' }}>
-                    બધા નો મિક્સ હિસાબ
-                  </h3>
-                  <span className="badge badge-primary" style={{ fontSize: '0.62rem', background: '#d97706' }}>
-                    માસ્ટર કેશબુક
-                  </span>
-                </div>
-                <p style={{ color: 'var(--text-muted)', fontSize: isMobile ? '0.75rem' : '0.84rem', margin: '3px 0 0', lineHeight: 1.4 }}>
-                  લૂમ્સ, પ્રિશા ફેબ એમ્બ્રોઈડરી, હીરા વેપાર (કેયુર જેમ્સ), ઉછીના-લોન અને સંયુક્ત પરિવારનો માસિક કેશબુક હિસાબ
-                </p>
-              </div>
-            </div>
-
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: '#d97706', fontWeight: 800, fontSize: isMobile ? '0.84rem' : '0.94rem' }}>
-              <span>ખાતાવહી ખોલો</span>
-              <ChevronRight size={18} />
-            </div>
-          </div>
-
-          {businesses.map(biz => {
-            const bizManager = allUsers.find(u => u.id === biz.manager_id);
-            const isManager = biz.manager_id === user?.id;
-
-            return (
-              <div
-                key={biz.id}
-                className="glass-card-interactive"
-                style={{
-                  padding: isMobile ? '16px' : '22px',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  justifyContent: 'space-between',
-                  minHeight: '180px',
-                  borderTop: isManager ? '3px solid var(--secondary)' : undefined
-                }}
-                onClick={() => selectBiz(biz)}
-                role="button"
-                tabIndex={0}
-                onKeyDown={(e) => e.key === 'Enter' && selectBiz(biz)}
-              >
-                <div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <div style={{ width: '44px', height: '44px', borderRadius: 'var(--radius-md)', background: 'rgba(96, 165, 250, 0.12)', border: '1px solid rgba(96, 165, 250, 0.25)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                      <Briefcase size={22} color="var(--secondary)" />
-                    </div>
-                    {(user?.role === 'admin' || isManager) && (
-                      <button
-                        className="btn-icon"
-                        style={{ color: 'var(--error)' }}
-                        onClick={(e) => handleDeleteBusiness(biz.id, e)}
-                        title="ધંધો કાઢી નાખો"
-                      >
-                        <Trash2 size={16} />
-                      </button>
-                    )}
-                  </div>
-
-                  <h3 style={{ fontSize: '1.2rem', marginTop: '14px', fontWeight: 700, color: 'var(--text-main)' }}>
-                    {biz.name}
-                  </h3>
-                  <p style={{ color: 'var(--text-muted)', fontSize: '0.82rem', marginTop: '4px', lineHeight: 1.4 }}>
-                    {biz.description || 'કોઈ ખાસ નોંધ નથી.'}
-                  </p>
-                </div>
-
-                <div style={{ marginTop: '14px', paddingTop: '10px', borderTop: '1px solid var(--border-glass)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                    <UserCheck size={14} color="var(--text-muted)" />
-                    <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
-                      સંચાલક: <strong>{bizManager ? bizManager.username : 'બધા સભ્યો'}</strong>
-                    </span>
-                  </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '4px', color: 'var(--primary)', fontSize: '0.82rem', fontWeight: 700 }}>
-                    <span>ખાતાવહી</span>
-                    <ChevronRight size={16} />
-                  </div>
-                </div>
-              </div>
-            );
-          })}
-
-          {businesses.length === 0 && (
-            <div className="glass-card" style={{ gridColumn: '1/-1' }}>
-              <EmptyState icon={Briefcase} message="હજુ સુધી કોઈ વ્યવસાય નોંધાયેલ નથી. એડમિન દ્વારા નવો વ્યવસાય ઉમેરો." />
-            </div>
-          )}
-        </div>
-
-        {/* Create Business Modal */}
-        <Modal show={showBizModal} onClose={() => setShowBizModal(false)} title="નવો ધંધો / વ્યવસાય રજીસ્ટર કરો" maxWidth="480px">
-          <form onSubmit={handleCreateBusiness} style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '12px' }}>
-            <div className="form-group">
-              <label className="form-label">ધંધાનું સત્તાવાર નામ *</label>
-              <input
-                type="text"
-                className="input-field"
-                placeholder="દા.ત. વ્રજ ટેક્સટાઈલ્સ અથવા શ્યામ ડાયમંડ"
-                value={bizName}
-                onChange={e => setBizName(e.target.value)}
-                required
-              />
-            </div>
-            <div className="form-group">
-              <label className="form-label">ધંધાનો પ્રકાર / વર્ણન</label>
-              <textarea
-                className="input-field"
-                placeholder="કાપડ વેપાર, હીરા ઘસવાનો વ્યવસાય, મશીનરી વર્ક..."
-                value={bizDesc}
-                onChange={e => setBizDesc(e.target.value)}
-                style={{ minHeight: '75px' }}
-              />
-            </div>
-            <div className="form-group">
-              <label className="form-label">જવાબદાર સંચાલક (Manager)</label>
-              <select className="input-field" value={bizManagerId} onChange={e => setBizManagerId(e.target.value)}>
-                <option value="">-- સંચાલક પસંદ કરો (બધા સભ્યો માત્ર જોઈ શકશે) --</option>
-                {allUsers.map(u => (
-                  <option key={u.id} value={u.id}>
-                    {u.username} ({u.role === 'admin' ? 'એડમિન' : 'સભ્ય'})
-                  </option>
-                ))}
-              </select>
-              <small style={{ color: 'var(--text-muted)', fontSize: '0.72rem', marginTop: '4px', display: 'block' }}>
-                માત્ર એડમિન અને પસંદ કરેલા સંચાલક જ આ ધંધામાં હિસાબ ઉમેરી કે સુધારી શકશે.
-              </small>
-            </div>
-            <div className="modal-footer">
-              <button type="button" className="btn btn-secondary" onClick={() => setShowBizModal(false)}>રદ</button>
-              <button type="submit" className="btn btn-primary" disabled={actionLoading}>નોંધણી કરો</button>
-            </div>
+            {bizError && <InlineBanner tone="error" message={bizError} />}
+            <div className="form-section-title">{t('basicInfo')}</div>
+            <Input
+              large
+              label={t('navBusiness')}
+              value={bizName}
+              onChange={(e) => setBizName(e.target.value)}
+              placeholder="e.g. Keyur Gems"
+              required
+            />
+            <Input
+              large
+              label={t('particulars')}
+              value={bizDesc}
+              onChange={(e) => setBizDesc(e.target.value)}
+              placeholder="Business type / description"
+            />
+            <Select
+              large
+              label={t('operator')}
+              value={bizManagerId}
+              onChange={(e) => setBizManagerId(e.target.value)}
+            >
+              <option value="">{t('allMembers')}</option>
+              {allUsers.map((u) => (
+                <option key={u.id} value={u.id}>
+                  {u.username}
+                </option>
+              ))}
+            </Select>
           </form>
-        </Modal>
+        </Drawer>
+
+        <ConfirmDialog
+          open={Boolean(confirmDeleteBiz)}
+          onClose={() => setConfirmDeleteBiz(null)}
+          onConfirm={handleConfirmDeleteBiz}
+          title={`${t('delete')} · ${confirmDeleteBiz?.name || ''}`}
+          description={`${t('deleteEntryDescPrefix')} "${confirmDeleteBiz?.name || ''}"? ${t('deleteBusinessConfirm')}`}
+          confirmLabel={t('delete')}
+          cancelLabel={t('cancel')}
+          loading={deleteBizMut.isPending}
+        />
+
+        <ConfirmDialog
+          open={Boolean(showDiscardConfirm)}
+          onClose={() => setShowDiscardConfirm(null)}
+          onConfirm={() => {
+            showDiscardConfirm?.();
+            setShowDiscardConfirm(null);
+          }}
+          title={t('discardTitle')}
+          description={t('discardDesc')}
+          confirmLabel={t('discardConfirm')}
+          cancelLabel={t('keepEditing')}
+        />
       </div>
     );
   }
 
-  // ═══════ BUSINESS DETAIL: ACCOUNTANT WORKBENCH ═══════
-  if (detailLoading) return <LoadingScreen />;
-
+  // ═══════ VIEW 2: BUSINESS LEDGER WORKBENCH ═══════
   return (
-    <div className="animate-slide-up">
-      {/* Print Only Official Ledger Header */}
-      <div className="print-only print-header">
-        <h1>{currentBiz.name} — સત્તાવાર હિસાબી પત્રક</h1>
-        <p>{currentBiz.description || 'વ્યવસાયિક ખાતાવહી અને નાણાકીય અહેવાલ'}</p>
-        <p style={{ fontSize: '9pt', color: '#666', marginTop: '4px' }}>
-          તારીખ: {new Date().toLocaleDateString('gu-IN', { day: '2-digit', month: 'long', year: 'numeric' })} | સંચાલક: {allUsers.find(u => u.id === currentBiz.manager_id)?.username || 'મુખ્ય સંચાલક'}
-        </p>
+    <div className="page-stack animate-fade-in">
+      {/* Print Letterhead */}
+      <div className="print-only print-letterhead">
+        <div className="print-letterhead-brand">
+          <BrandLogo size={36} />
+          <div>
+            <h1>{currentBiz.name}</h1>
+            <p>{currentBiz.description || t('brandFull')}</p>
+          </div>
+        </div>
+        <div style={{ textAlign: 'right', fontSize: '8.5pt', color: '#4B5A63' }}>
+          <div>{formatDisplayDate(new Date().toISOString().split('T')[0], language)}</div>
+          <div>
+            {t('operator')}: {allUsers.find((u) => u.id === currentBiz.manager_id)?.username || t('allMembers')}
+          </div>
+        </div>
       </div>
 
-      {/* Screen Navigation */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: isMobile ? '6px' : '10px', marginBottom: isMobile ? '6px' : '12px' }}>
-        <button className="back-navigation-btn" onClick={clearBiz} style={{ margin: 0 }}>
-          <ArrowLeft size={14} />
-          <span>ધંધાઓ</span>
-        </button>
+      {/* Top Header */}
+      <div className="toolbar-row no-print">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
+          <Button variant="secondary" size="sm" leftIcon={<ArrowLeft size={15} />} onClick={clearBiz}>
+            {t('back')}
+          </Button>
+          <div style={{ minWidth: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <h1 className="type-h1">{currentBiz.name}</h1>
+              <Badge tone="neutral">
+                {t('operator')}: {allUsers.find((u) => u.id === currentBiz.manager_id)?.username || t('allMembers')}
+              </Badge>
+            </div>
+            {currentBiz.description && <p className="type-caption">{currentBiz.description}</p>}
+          </div>
+        </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: isMobile ? '6px' : '8px' }}>
-          <button className="btn btn-secondary btn-sm" onClick={handlePrint} title="હિસાબી પત્રક પ્રિન્ટ / PDF ડાઉનલોડ">
-            <Printer size={14} />
-            <span className={isMobile ? 'hide-on-mobile' : ''}>પ્રિન્ટ</span>
-          </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          {recordsQ.dataUpdatedAt > 0 && (
+            <span className="type-caption hide-on-mobile">
+              {formatRelativeTime(recordsQ.dataUpdatedAt, language)}
+            </span>
+          )}
+          <IconButton
+            label={t('refresh')}
+            onClick={() => {
+              void recordsQ.refetch();
+              void investmentsQ.refetch();
+            }}
+          >
+            <RefreshCw size={16} className={recordsQ.isFetching ? 'animate-spin' : ''} />
+          </IconButton>
+          <Button variant="secondary" size="sm" leftIcon={<Printer size={15} />} onClick={() => window.print()}>
+            <span className="hide-on-mobile">{t('print')}</span>
+          </Button>
           {canManage && (
-            <button className="btn btn-primary btn-sm" onClick={handleOpenAddRecord}>
-              <Plus size={14} />
-              <span>વાઉચર એન્ટ્રી</span>
-            </button>
+            <Button variant="primary" size="sm" leftIcon={<Plus size={15} />} onClick={handleOpenAddRecord}>
+              {t('voucherEntry')}
+            </Button>
           )}
         </div>
       </div>
 
-      {/* Official Business Header Banner */}
-      <div className="glass-card entity-banner" style={{ marginTop: isMobile ? '4px' : '12px', padding: isMobile ? '7px 10px' : '18px 24px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: isMobile ? '8px' : '14px' }}>
-          <div className="selection-avatar-badge" style={{ margin: 0, width: isMobile ? '32px' : '48px', height: isMobile ? '32px' : '48px', borderRadius: 'var(--radius-sm)', background: 'linear-gradient(135deg, #1e3a8a, #3b82f6)' }}>
-            <Briefcase size={isMobile ? 16 : 22} color="#ffffff" />
-          </div>
-          <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-              <h2 style={{ fontSize: isMobile ? '0.98rem' : '1.4rem', fontWeight: 800, margin: 0 }}>{currentBiz.name}</h2>
-              <span className="badge badge-primary" style={{ fontSize: '0.6rem' }}>ઓડિટ</span>
-            </div>
-            <p style={{ color: 'var(--text-muted)', fontSize: '0.68rem', margin: '1px 0 0' }}>
-              {currentBiz.description || 'ચાર્ટર્ડ એકાઉન્ટન્ટ સ્ટાન્ડર્ડ ખાતાવહી'}
-            </p>
-          </div>
-        </div>
-
-        <div style={{ textAlign: 'right' }}>
-          <span style={{ fontSize: '0.65rem', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>સંચાલક</span>
-          <p style={{ fontSize: '0.8rem', fontWeight: 700, margin: 0, color: 'var(--text-main)' }}>
-            {allUsers.find(u => u.id === currentBiz.manager_id)?.username || 'કોઈ નથી'}
-          </p>
-        </div>
-      </div>
-
-      {/* High-Density Accountant Executive KPI Cards (Zero Graphs) */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: isMobile ? '6px' : '10px', marginBottom: '2px' }}>
-        <span style={{ fontSize: '0.68rem', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.04em', color: 'var(--text-muted)' }}>
-          નાણાકીય સારાંશ (Executive KPIs)
-        </span>
-        {isMobile && (
-          <button
-            type="button"
-            onClick={() => setShowKpiSummary(!showKpiSummary)}
-            style={{ background: 'transparent', border: 'none', color: 'var(--primary)', fontSize: '0.72rem', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '3px' }}
-          >
-            <span>{showKpiSummary ? 'છુપાવો' : 'વિસ્તૃત કરો'}</span>
-            {showKpiSummary ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-          </button>
-        )}
-      </div>
-
-      {!showKpiSummary && isMobile ? (
-        <div className="acc-kpi-collapsed-bar" onClick={() => setShowKpiSummary(true)}>
-          <span>વેચાણ: <strong className="text-credit">₹{totalRev.toLocaleString('en-IN')}</strong></span>
-          <span>•</span>
-          <span>ખરીદી: <strong className="text-debit">₹{totalPurchases.toLocaleString('en-IN')}</strong></span>
-          <span>•</span>
-          <span className={netProfit >= 0 ? 'text-net-profit' : 'text-net-loss'}>
-            નફો: <strong>₹{netProfit.toLocaleString('en-IN')}</strong>
-          </span>
-        </div>
+      {recordsQ.isLoading ? (
+        <PageSkeleton cards={5} rows={6} />
       ) : (
-        <div className="acc-kpi-grid">
-          <div className="acc-kpi-card kpi-income">
-            <div className="acc-kpi-header">
-              <span className="acc-kpi-title">કુલ વેચાણ ટર્નઓવર</span>
-              <span className="acc-kpi-badge badge-success">આવક</span>
-            </div>
-            <div className="acc-kpi-value text-credit">₹{totalRev.toLocaleString('en-IN')}</div>
-            <div className="acc-kpi-subtext">
-              <span>સરેરાશ: ₹{Math.round(avgMonthlyRev).toLocaleString('en-IN')}/મહિને</span>
-            </div>
-          </div>
-
-          <div className="acc-kpi-card kpi-expense">
-            <div className="acc-kpi-header">
-              <span className="acc-kpi-title">માલ ખરીદી (COGS)</span>
-              <span className="acc-kpi-badge badge-danger">ખરીદી</span>
-            </div>
-            <div className="acc-kpi-value text-debit">₹{totalPurchases.toLocaleString('en-IN')}</div>
-            <div className="acc-kpi-subtext">
-              <span>કાચો નફો: ₹{grossProfit.toLocaleString('en-IN')} ({grossMargin.toFixed(1)}%)</span>
-            </div>
-          </div>
-
-          <div className="acc-kpi-card kpi-expense">
-            <div className="acc-kpi-header">
-              <span className="acc-kpi-title">સંચાલન ખર્ચ (OPEX)</span>
-              <span className="acc-kpi-badge" style={{ background: 'rgba(251, 191, 36, 0.15)', color: 'var(--warning)' }}>ઓફિસ</span>
-            </div>
-            <div className="acc-kpi-value text-debit">₹{totalOperatingExp.toLocaleString('en-IN')}</div>
-            <div className="acc-kpi-subtext">
-              <span>રેશિયો: {opexRatio.toFixed(1)}%</span>
-            </div>
-          </div>
-
-          <div className="acc-kpi-card kpi-profit">
-            <div className="acc-kpi-header">
-              <span className="acc-kpi-title">ચોખ્ખો સંચાલન નફો</span>
-              <span className={`acc-kpi-badge ${netProfit >= 0 ? 'badge-success' : 'badge-danger'}`}>
-                {netMargin.toFixed(1)}%
-              </span>
-            </div>
-            <div className={`acc-kpi-value ${netProfit >= 0 ? 'text-net-profit' : 'text-net-loss'}`}>
-              ₹{netProfit.toLocaleString('en-IN')}
-            </div>
-            <div className="acc-kpi-subtext">
-              <span>{netProfit >= 0 ? 'ચોખ્ખી નફાકારકતા' : 'ધંધામાં નુકસાન'}</span>
-            </div>
-          </div>
-
-          <div className="acc-kpi-card kpi-capital">
-            <div className="acc-kpi-capital-content">
-              <div className="acc-kpi-header">
-                <span className="acc-kpi-title">ચોખ્ખી કાર્યકારી મૂડી</span>
-                <span className="acc-kpi-badge badge-secondary">બેલેન્સ</span>
-              </div>
-              <div className="acc-kpi-subtext">
-                <span>રોકાણ: ₹{totalInvested.toLocaleString('en-IN')} | ઉપાડ: ₹{totalWithdrawn.toLocaleString('en-IN')}</span>
-              </div>
-            </div>
-            <div className="acc-kpi-value" style={{ color: 'var(--secondary)' }}>
-              ₹{totalWorkingBalance.toLocaleString('en-IN')}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Accountant Toolbar (Search, Filter, Actions, Tabs) */}
-      <div className="accountant-toolbar">
-        <div className="accountant-toolbar-left">
-          {/* Tab Selection */}
-          <div className="accountant-tabs">
-            <button
-              className={`acc-tab ${activeTab === 'ledger' ? 'active' : ''}`}
-              onClick={() => setActiveTab('ledger')}
-            >
-              <BookOpen size={15} />
-              <span>ખાતાવહી પત્રક</span>
-            </button>
-            <button
-              className={`acc-tab ${activeTab === 'pl_statement' ? 'active' : ''}`}
-              onClick={() => setActiveTab('pl_statement')}
-            >
-              <Calculator size={15} />
-              <span>નફો-નુકસાન પત્રક (P&L)</span>
-            </button>
-            <button
-              className={`acc-tab ${activeTab === 'capital' ? 'active' : ''}`}
-              onClick={() => setActiveTab('capital')}
-            >
-              <Wallet size={15} />
-              <span>મૂડી અને રોકાણ ખાતું</span>
-            </button>
-            <button
-              className={`acc-tab ${activeTab === 'ratios' ? 'active' : ''}`}
-              onClick={() => setActiveTab('ratios')}
-            >
-              <ShieldCheck size={15} />
-              <span>ઓડિટ રેશિયો</span>
-            </button>
-          </div>
-        </div>
-
-        <div className="accountant-toolbar-right">
-          {/* Search Box */}
-          <div className="accountant-search-box">
-            <Search size={15} className="search-icon" />
-            <input
-              type="text"
-              className="accountant-search-input"
-              placeholder="વાઉચર, નોંધ, રકમ શોધો..."
-              value={searchQuery}
-              onChange={e => setSearchQuery(e.target.value)}
+        <>
+          {/* 5 Equal KPI Tiles */}
+          <div className="kpi-grid-5">
+            <KpiTile
+              label={t('monthlySales')}
+              value={totalRev}
+              deltaLabel={`${processedRecords.length}`}
+              deltaTone="income"
+              sparkline={sparklineSales}
+              subtext={`${t('avgPerVoucher')}: ${formatINR(avgMonthlyRev)}`}
+            />
+            <KpiTile
+              label={t('purchasesCogs')}
+              value={totalPurchases}
+              deltaLabel={`${grossMargin.toFixed(1)}%`}
+              deltaTone="neutral"
+              subtext={`${t('grossProfit')}: ${formatINR(grossProfit)}`}
+            />
+            <KpiTile
+              label={t('operatingExpense')}
+              value={totalOperatingExp}
+              deltaLabel={`${opexRatio.toFixed(1)}%`}
+              deltaTone="expense"
+              subtext={`${t('operatingExpense')} ratio`}
+            />
+            <KpiTile
+              label={t('netProfit')}
+              value={netProfit}
+              showSign
+              deltaLabel={`${netMargin.toFixed(1)}%`}
+              deltaTone={netProfit >= 0 ? 'income' : 'expense'}
+              valueColor={netProfit >= 0 ? 'var(--income)' : 'var(--expense)'}
+              sparkline={sparklineProfit}
+            />
+            <KpiTile
+              label={t('workingCapital')}
+              value={totalWorkingBalance}
+              deltaLabel={t('netCapital')}
+              deltaTone="asset"
+              subtext={`${formatINR(totalInvested)} · ${formatINR(totalWithdrawn)}`}
             />
           </div>
 
-          {/* Period Filter */}
-          <select
-            className="accountant-filter-select"
-            value={periodFilter}
-            onChange={e => setPeriodFilter(e.target.value as any)}
-          >
-            <option value="all">તમામ હિસાબ (All Time)</option>
-            <option value="30days">છેલ્લા ૩૦ દિવસ</option>
-            <option value="6months">છેલ્લા ૬ મહિના</option>
-            <option value="fy_current">ચાલુ નાણાકીય વર્ષ (FY)</option>
-            <option value="fy_prev">ગત નાણાકીય વર્ષ (Prev FY)</option>
-          </select>
-        </div>
-      </div>
-
-      {/* ═══════════ TAB 1: GENERAL LEDGER ═══════════ */}
-      {activeTab === 'ledger' && (
-        <div className="glass-card" style={{ padding: isMobile ? '12px' : '20px', marginTop: isMobile ? '8px' : '14px' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: isMobile ? '10px' : '14px', flexWrap: 'wrap', gap: '8px' }}>
-            <div>
-              <h3 className="card-title" style={{ margin: 0, borderBottom: 'none', paddingBottom: 0, fontSize: isMobile ? '1rem' : '1.15rem' }}>
-                વ્યવસાયિક ખાતાવહી (General Ledger)
-              </h3>
-              <p style={{ color: 'var(--text-muted)', fontSize: '0.74rem', margin: '2px 0 0' }}>
-                તમામ વાઉચર એન્ટ્રીઓ, ખરીદી, વેચાણ અને ચોખ્ખા નફાની દ્વિ-નોંધી ખાતાવહી.
-              </p>
-            </div>
-
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              {/* View Toggle */}
-              <div className="view-toggle-wrap">
-                <button
-                  type="button"
-                  className={`view-toggle-btn ${viewMode === 'cards' ? 'active' : ''}`}
-                  onClick={() => setViewMode('cards')}
-                  title="કાર્ડ વ્યૂ"
-                >
-                  <LayoutGrid size={13} />
-                  <span>કાર્ડ</span>
-                </button>
-                <button
-                  type="button"
-                  className={`view-toggle-btn ${viewMode === 'table' ? 'active' : ''}`}
-                  onClick={() => setViewMode('table')}
-                  title="ટેબલ પત્રક"
-                >
-                  <Table size={13} />
-                  <span>ટેબલ</span>
-                </button>
-              </div>
-
-              {canManage && (
-                <button className="btn btn-secondary btn-sm" onClick={() => setShowAddColumnModal(true)}>
-                  <Plus size={14} /> <span className={isMobile ? 'hide-on-mobile' : ''}>નવી કોલમ</span>
-                </button>
-              )}
-            </div>
+          {/* Scrollable Segmented Tabs */}
+          <div className="toolbar-row no-print">
+            <SegmentedTabs
+              value={activeTab}
+              onChange={setActiveTab}
+              options={[
+                { value: 'ledger', label: t('tabLedger'), icon: <BookOpen size={15} /> },
+                { value: 'pl_statement', label: t('tabPL'), icon: <TrendingUp size={15} /> },
+                { value: 'capital', label: t('tabCapital'), icon: <Coins size={15} /> },
+                { value: 'ratios', label: t('tabAudit'), icon: <Calculator size={15} /> },
+              ]}
+            />
           </div>
 
-          {filteredRecords.length === 0 ? (
-            <EmptyState icon={FileText} message="આ સમયગાળામાં કોઈ ખાતાવહી એન્ટ્રીઓ ઉપલબ્ધ નથી." />
-          ) : viewMode === 'cards' ? (
-            <div>
-              {/* Mobile Ledger Summary Totals */}
-              <div className="mobile-ledger-totals">
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span style={{ fontSize: '0.74rem', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.04em', color: 'var(--text-main)' }}>
-                    કુલ સરવાળો (TOTALS)
-                  </span>
-                  <span style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>
-                    {filteredRecords.length} વાઉચર
-                  </span>
-                </div>
-                <div className="mobile-ledger-totals-grid">
-                  <div className="mobile-ledger-totals-item">
-                    <span className="acc-financial-cell-title">કુલ વેચાણ [જમા]</span>
-                    <span className="acc-financial-cell-val text-credit">₹{totalRev.toLocaleString('en-IN')}</span>
-                  </div>
-                  <div className="mobile-ledger-totals-item">
-                    <span className="acc-financial-cell-title">માલ ખરીદી [ઉધાર]</span>
-                    <span className="acc-financial-cell-val text-debit">₹{totalPurchases.toLocaleString('en-IN')}</span>
-                  </div>
-                  <div className="mobile-ledger-totals-item">
-                    <span className="acc-financial-cell-title">સંચાલન ખર્ચ [ઉધાર]</span>
-                    <span className="acc-financial-cell-val text-debit">₹{totalOperatingExp.toLocaleString('en-IN')}</span>
-                  </div>
-                  <div className="mobile-ledger-totals-item highlight">
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <span className="acc-financial-cell-title" style={{ color: 'var(--primary)', fontWeight: 800 }}>
-                        ચોખ્ખો નફો [સિલક]
-                      </span>
-                      <span className={`badge ${netProfit >= 0 ? 'badge-success' : 'badge-danger'}`} style={{ fontSize: '0.62rem' }}>
-                        {netMargin.toFixed(1)}%
-                      </span>
-                    </div>
-                    <span className={`acc-financial-cell-val ${netProfit >= 0 ? 'text-net-profit' : 'text-net-loss'}`} style={{ fontSize: '1.05rem' }}>
-                      ₹{netProfit.toLocaleString('en-IN')}
-                    </span>
-                  </div>
-                </div>
-              </div>
-
-              {/* Voucher Cards List */}
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                {filteredRecords.map(rec => (
-                  <div key={rec.id} className={`acc-record-card ${rec.profit >= 0 ? 'profit' : 'loss'}`}>
-                    <div className="acc-record-card-header">
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                        <span className="acc-record-card-date">{rec.displayDate}</span>
-                        <span className="acc-record-card-voucher">{rec.voucher}</span>
-                      </div>
-                      <span className={`status-pill ${rec.status === 'ચૂકવેલ' ? 'status-paid' : 'status-pending'}`}>
-                        {rec.status === 'ચૂકવેલ' ? <CheckCircle2 size={11} /> : <Clock size={11} />}
-                        {rec.status}
-                      </span>
-                    </div>
-
-                    <div className="acc-record-card-particulars">
-                      {rec.particulars || 'નિયમિત વ્યવસાયિક હિસાબ'}
-                    </div>
-
-                    <div className="acc-record-financial-grid">
-                      <div>
-                        <span className="acc-financial-cell-title">વેચાણ (CR)</span>
-                        <span className="acc-financial-cell-val text-credit">₹{rec.revenue.toLocaleString('en-IN')}</span>
-                      </div>
-                      <div>
-                        <span className="acc-financial-cell-title">ખરીદી (DR)</span>
-                        <span className="acc-financial-cell-val text-debit">₹{rec.cost.toLocaleString('en-IN')}</span>
-                      </div>
-                      <div>
-                        <span className="acc-financial-cell-title">ખર્ચ (DR)</span>
-                        <span className="acc-financial-cell-val text-debit">₹{rec.expenses.toLocaleString('en-IN')}</span>
-                      </div>
-                    </div>
-
-                    {/* Custom Columns if any */}
-                    {currentBiz.custom_columns && currentBiz.custom_columns.length > 0 && (
-                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', marginTop: '2px' }}>
-                        {currentBiz.custom_columns.map(col => {
-                          const val = rec.custom_data?.[col];
-                          if (val === undefined || val === '') return null;
-                          return (
-                            <span key={col} style={{ fontSize: '0.68rem', padding: '2px 6px', borderRadius: 'var(--radius-xs)', background: 'var(--bg-input)', border: '1px solid var(--border-glass)', color: 'var(--text-secondary)' }}>
-                              <strong>{col}:</strong> {typeof val === 'number' ? `₹${val.toLocaleString('en-IN')}` : val}
-                            </span>
-                          );
-                        })}
-                      </div>
-                    )}
-
-                    <div className="acc-record-profit-row">
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                        <span style={{ fontSize: '0.74rem', color: 'var(--text-muted)', fontWeight: 600 }}>ચોખ્ખો નફો:</span>
-                        <span className={`badge ${rec.profit >= 0 ? 'badge-success' : 'badge-danger'}`} style={{ fontSize: '0.6rem' }}>
-                          {rec.margin.toFixed(1)}%
-                        </span>
-                      </div>
-                      <span className={`acc-financial-cell-val ${rec.profit >= 0 ? 'text-net-profit' : 'text-net-loss'}`} style={{ fontSize: '0.98rem' }}>
-                        ₹{rec.profit.toLocaleString('en-IN')}
-                      </span>
-                    </div>
-
-                    <div className="acc-record-card-footer">
-                      <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
-                        {rec.mode}
-                      </span>
-
-                      {canManage && (
-                        <div className="acc-record-card-actions">
-                          <button
-                            className="btn-icon"
-                            style={{ width: '28px', height: '28px', color: 'var(--primary)' }}
-                            onClick={() => handleOpenEditRecord(rec)}
-                            title="સુધારો"
-                          >
-                            <SlidersHorizontal size={14} />
-                          </button>
-                          <button
-                            className="btn-icon"
-                            style={{ width: '28px', height: '28px', color: 'var(--error)' }}
-                            onClick={() => handleDeleteRecord(rec.id)}
-                            title="કાઢી નાખો"
-                          >
-                            <Trash2 size={14} />
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          ) : (
-            <div className="accountant-table-wrap">
-              {isMobile && (
-                <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)', padding: '6px 8px', background: 'var(--bg-input)', borderBottom: '1px solid var(--border-glass)' }}>
-                  👈 તમામ ૧૧ કોલમ જોવા માટે આડું સ્ક્રોલ કરો 👉
-                </div>
-              )}
-              <table className="accountant-table">
-                <thead>
-                  <tr>
-                    <th>તારીખ</th>
-                    <th>વાઉચર નં.</th>
-                    <th>વિગત / શેરો</th>
-                    <th className="num-cell">વેચાણ [જમા / CR]</th>
-                    <th className="num-cell">માલ ખરીદી [ઉધાર / DR]</th>
-                    <th className="num-cell">સંચાલન [ઉધાર / DR]</th>
-                    {currentBiz.custom_columns?.map((col: string) => (
-                      <th key={col} className="num-cell">{col}</th>
-                    ))}
-                    <th className="num-cell">ચોખ્ખો નફો [સિલક]</th>
-                    <th>ચુકવણી પદ્ધતિ</th>
-                    <th>સ્થિતિ</th>
-                    {canManage && <th style={{ textAlign: 'center' }}>ક્રિયા</th>}
-                  </tr>
-                </thead>
-                <tbody>
-                  {filteredRecords.map(rec => (
-                    <tr key={rec.id}>
-                      <td className="col-date">{rec.displayDate}</td>
-                      <td className="col-voucher">{rec.voucher}</td>
-                      <td style={{ maxWidth: '200px', whiteSpace: 'normal', color: 'var(--text-main)' }}>
-                        {rec.particulars || 'નિયમિત માસિક હિસાબ'}
-                      </td>
-                      <td className="num-cell text-credit">₹{rec.revenue.toLocaleString('en-IN')}</td>
-                      <td className="num-cell text-debit">₹{rec.cost.toLocaleString('en-IN')}</td>
-                      <td className="num-cell text-debit">₹{rec.expenses.toLocaleString('en-IN')}</td>
-                      {currentBiz.custom_columns?.map((col: string) => (
-                        <td key={col} className="num-cell">
-                          {rec.custom_data && rec.custom_data[col] !== undefined
-                            ? (typeof rec.custom_data[col] === 'number'
-                                ? `₹${rec.custom_data[col].toLocaleString('en-IN')}`
-                                : rec.custom_data[col])
-                            : '-'}
-                        </td>
-                      ))}
-                      <td className={`num-cell ${rec.profit >= 0 ? 'text-net-profit' : 'text-net-loss'}`}>
-                        ₹{rec.profit.toLocaleString('en-IN')}
-                      </td>
-                      <td>
-                        <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>{rec.mode}</span>
-                      </td>
-                      <td>
-                        <span className={`status-pill ${rec.status === 'ચૂકવેલ' ? 'status-paid' : 'status-pending'}`}>
-                          {rec.status === 'ચૂકવેલ' ? <CheckCircle2 size={12} /> : <Clock size={12} />}
-                          {rec.status}
-                        </span>
-                      </td>
-                      {canManage && (
-                        <td style={{ textAlign: 'center' }}>
-                          <div style={{ display: 'inline-flex', gap: '6px' }}>
-                            <button
-                              className="btn-icon"
-                              style={{ width: '28px', height: '28px', color: 'var(--primary)' }}
-                              onClick={() => handleOpenEditRecord(rec)}
-                              title="સુધારો"
-                            >
-                              <SlidersHorizontal size={14} />
-                            </button>
-                            <button
-                              className="btn-icon"
-                              style={{ width: '28px', height: '28px', color: 'var(--error)' }}
-                              onClick={() => handleDeleteRecord(rec.id)}
-                              title="કાઢી નાખો"
-                            >
-                              <Trash2 size={14} />
-                            </button>
-                          </div>
-                        </td>
-                      )}
-                    </tr>
-                  ))}
-                </tbody>
-                <tfoot>
-                  <tr>
-                    <td colSpan={3} style={{ fontWeight: 800 }}>કુલ સરવાળો (TOTALS)</td>
-                    <td className="num-cell text-credit">₹{totalRev.toLocaleString('en-IN')}</td>
-                    <td className="num-cell text-debit">₹{totalPurchases.toLocaleString('en-IN')}</td>
-                    <td className="num-cell text-debit">₹{totalOperatingExp.toLocaleString('en-IN')}</td>
-                    {currentBiz.custom_columns?.map((col: string) => {
-                      const colTotal = filteredRecords.reduce((sum, r) => {
-                        const val = r.custom_data?.[col];
-                        return sum + (typeof val === 'number' ? val : 0);
-                      }, 0);
-                      return <td key={col} className="num-cell">₹{colTotal.toLocaleString('en-IN')}</td>;
-                    })}
-                    <td className={`num-cell ${netProfit >= 0 ? 'text-net-profit' : 'text-net-loss'}`}>
-                      ₹{netProfit.toLocaleString('en-IN')}
-                    </td>
-                    <td colSpan={canManage ? 3 : 2}>
-                      <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-                        {filteredRecords.length} વાઉચર એન્ટ્રીઓ
-                      </span>
-                    </td>
-                  </tr>
-                </tfoot>
-              </table>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* ═══════════ TAB 2: PROFIT & LOSS STATEMENT ═══════════ */}
-      {activeTab === 'pl_statement' && (
-        <div className="pl-statement-card">
-          <div className="pl-statement-header">
-            <div>
-              <div className="pl-statement-title">નફો અને નુકસાન પત્રક (Profit & Loss Statement)</div>
-              <div className="pl-statement-period">
-                સત્તાવાર ઓડિટ પત્રક | સમયગાળો: {periodFilter === 'all' ? 'સંપૂર્ણ રેકોર્ડ' : periodFilter}
-              </div>
-            </div>
-            <div style={{ textAlign: 'right' }}>
-              <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>ચોખ્ખો નફો ગુણોત્તર</span>
-              <div style={{ fontSize: '1.3rem', fontWeight: 800, color: netMargin >= 0 ? 'var(--success)' : 'var(--error)' }}>
-                {netMargin.toFixed(2)}%
-              </div>
-            </div>
-          </div>
-
-          {/* Section A: Revenue */}
-          <div className="pl-section-heading">ભાગ ૧: વેચાણ અને કારોબારી આવક (Trading Revenue)</div>
-          <div className="pl-line-item">
-            <span>કુલ વેચાણ આવક (Gross Turnover / Sales)</span>
-            <span className="num-cell text-credit">₹{totalRev.toLocaleString('en-IN')}</span>
-          </div>
-          <div className="pl-line-item subtotal">
-            <span>કુલ વ્યવસાયિક આવક (A)</span>
-            <span className="num-cell text-credit">₹{totalRev.toLocaleString('en-IN')}</span>
-          </div>
-
-          {/* Section B: Direct Costs */}
-          <div className="pl-section-heading">ભાગ ૨: માલ ખરીદી અને સીધા ખર્ચા (Cost of Goods Sold - COGS)</div>
-          <div className="pl-line-item">
-            <span>કાચા માલની ખરીદી (Purchases / Stock Cost)</span>
-            <span className="num-cell text-debit">₹{totalPurchases.toLocaleString('en-IN')}</span>
-          </div>
-          <div className="pl-line-item subtotal">
-            <span>કુલ સીધા ખર્ચા (B)</span>
-            <span className="num-cell text-debit">₹{totalPurchases.toLocaleString('en-IN')}</span>
-          </div>
-
-          {/* Gross Profit Line */}
-          <div className="pl-line-item" style={{ background: 'rgba(96, 165, 250, 0.08)', fontWeight: 800, marginTop: '8px' }}>
-            <span>કાચો નફો (GROSS PROFIT = A - B)</span>
-            <span className="num-cell" style={{ color: grossProfit >= 0 ? 'var(--secondary)' : 'var(--error)' }}>
-              ₹{grossProfit.toLocaleString('en-IN')} ({grossMargin.toFixed(1)}%)
-            </span>
-          </div>
-
-          {/* Section C: Operating Expenses */}
-          <div className="pl-section-heading">ભાગ ૩: સંચાલન અને પરચૂરણ ખર્ચા (Operating Expenses / OPEX)</div>
-          <div className="pl-line-item">
-            <span>સંચાલન અને દુકાન/ફેક્ટરી ખર્ચ</span>
-            <span className="num-cell text-debit">₹{totalOperatingExp.toLocaleString('en-IN')}</span>
-          </div>
-          {currentBiz.custom_columns?.map((col: string) => {
-            const colTotal = filteredRecords.reduce((sum, r) => {
-              const val = r.custom_data?.[col];
-              return sum + (typeof val === 'number' ? val : 0);
-            }, 0);
-            return (
-              <div key={col} className="pl-line-item">
-                <span>{col}</span>
-                <span className="num-cell text-debit">₹{colTotal.toLocaleString('en-IN')}</span>
-              </div>
-            );
-          })}
-          <div className="pl-line-item subtotal">
-            <span>કુલ સંચાલન ખર્ચા (C)</span>
-            <span className="num-cell text-debit">
-              ₹{(totalOperatingExp + (currentBiz.custom_columns?.reduce((sum: number, col: string) => {
-                return sum + filteredRecords.reduce((s, r) => s + (typeof r.custom_data?.[col] === 'number' ? r.custom_data[col] : 0), 0);
-              }, 0) || 0)).toLocaleString('en-IN')}
-            </span>
-          </div>
-
-          {/* Grand Net Profit */}
-          <div className={`pl-line-item grand-total ${netProfit < 0 ? 'loss' : ''}`}>
-            <span>ચોખ્ખો સંચાલન નફો (NET OPERATING PROFIT)</span>
-            <span className="num-cell" style={{ fontSize: '1.3rem' }}>
-              ₹{netProfit.toLocaleString('en-IN')}
-            </span>
-          </div>
-
-          <div style={{ marginTop: '16px', padding: '12px 16px', borderRadius: 'var(--radius-md)', background: 'var(--bg-input)', border: '1px solid var(--border-glass)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
-            <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-              ઓડિટ નોંધ: ચોખ્ખો નફો તમામ આવકમાંથી ખરીદી અને સંચાલન ખર્ચા બાદ કર્યા પછીનો સત્તાવાર ચોખ્ખો હિસાબ છે.
-            </span>
-            <span className="badge badge-success">ઓડિટ પૂર્ણ</span>
-          </div>
-        </div>
-      )}
-
-      {/* ═══════════ TAB 3: CAPITAL & PARTNERS LEDGER ═══════════ */}
-      {activeTab === 'capital' && (
-        <div className="glass-card" style={{ padding: isMobile ? '14px' : '20px', marginTop: '14px' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px', flexWrap: 'wrap', gap: '10px' }}>
-            <div>
-              <h3 className="card-title" style={{ margin: 0, borderBottom: 'none', paddingBottom: 0 }}>
-                મૂડી ખાતું અને ભાગીદારોનું પત્રક (Capital Account Ledger)
-              </h3>
-              <p style={{ color: 'var(--text-muted)', fontSize: '0.78rem', margin: '2px 0 0' }}>
-                વ્યવસાયમાં ભાગીદારો / વ્યક્તિઓ દ્વારા કરવામાં આવેલ રોકાણ અને ઉપાડની નોંધ.
-              </p>
-            </div>
-
-            {canManage && (
-              <button className="btn btn-primary btn-sm" onClick={() => setShowInvModal(true)}>
-                <Plus size={14} /> રોકાણ / ઉપાડ નોંધ
-              </button>
-            )}
-          </div>
-
-          {/* Partner wise summary cards */}
-          <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : 'repeat(auto-fit, minmax(220px, 1fr))', gap: '10px', marginBottom: '16px' }}>
-            {partnerBreakdown.map(p => (
-              <div key={p.name} className="ratio-box" style={{ flexDirection: 'column', gap: '6px' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', width: '100%', alignItems: 'center' }}>
-                  <span style={{ fontWeight: 700, fontSize: '0.95rem', color: 'var(--text-main)' }}>{p.name}</span>
-                  <span className={`badge ${p.net >= 0 ? 'badge-success' : 'badge-danger'}`} style={{ fontSize: '0.68rem' }}>
-                    {p.net >= 0 ? 'રોકાણકાર' : 'ઉપાડદાર'}
-                  </span>
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', width: '100%', fontSize: '0.78rem', color: 'var(--text-muted)' }}>
-                  <span>કુલ રોકાણ: ₹{p.invested.toLocaleString('en-IN')}</span>
-                  <span>ઉપાડ: ₹{p.withdrawn.toLocaleString('en-IN')}</span>
-                </div>
-                <div style={{ fontSize: '1.05rem', fontWeight: 800, color: p.net >= 0 ? 'var(--success)' : 'var(--error)', marginTop: '4px' }}>
-                  ચોખ્ખી સિલક: ₹{p.net.toLocaleString('en-IN')}
-                </div>
-              </div>
-            ))}
-          </div>
-
-          {/* Investments Table */}
-          {investments.length === 0 ? (
-            <EmptyState icon={TrendingUp} message="હજુ સુધી કોઈ રોકાણ અથવા ઉપાડની નોંધ થયેલ નથી." />
-          ) : (
-            <div className="accountant-table-wrap">
-              <table className="accountant-table">
-                <thead>
-                  <tr>
-                    <th>તારીખ</th>
-                    <th>વ્યક્તિ / ભાગીદારનું નામ</th>
-                    <th>વ્યવહાર પ્રકાર</th>
-                    <th className="num-cell">જમા [રોકાણ / CR]</th>
-                    <th className="num-cell">ઉધાર [ઉપાડ / DR]</th>
-                    {canManage && <th style={{ textAlign: 'center' }}>ક્રિયા</th>}
-                  </tr>
-                </thead>
-                <tbody>
-                  {investments.map(inv => (
-                    <tr key={inv.id}>
-                      <td className="col-date">{new Date(inv.date).toLocaleDateString('gu-IN', { day: '2-digit', month: 'short', year: 'numeric' })}</td>
-                      <td style={{ fontWeight: 700, color: 'var(--text-main)' }}>{inv.person_name}</td>
-                      <td>
-                        <span className={`status-pill ${inv.type === 'INVESTMENT' ? 'status-paid' : 'status-pending'}`}>
-                          {inv.type === 'INVESTMENT' ? <ArrowUpRight size={12} /> : <ArrowDownRight size={12} />}
-                          {inv.type === 'INVESTMENT' ? 'રોકાણ (Capital Inflow)' : 'ઉપાડ (Drawings Outflow)'}
-                        </span>
-                      </td>
-                      <td className="num-cell text-credit">
-                        {inv.type === 'INVESTMENT' ? `₹${inv.amount.toLocaleString('en-IN')}` : '-'}
-                      </td>
-                      <td className="num-cell text-debit">
-                        {inv.type === 'WITHDRAWAL' ? `₹${inv.amount.toLocaleString('en-IN')}` : '-'}
-                      </td>
-                      {canManage && (
-                        <td style={{ textAlign: 'center' }}>
-                          <button
-                            className="btn-icon"
-                            style={{ color: 'var(--error)', width: '28px', height: '28px' }}
-                            onClick={() => handleDeleteInvestment(inv.id)}
-                            title="કાઢી નાખો"
-                          >
-                            <Trash2 size={14} />
-                          </button>
-                        </td>
-                      )}
-                    </tr>
-                  ))}
-                </tbody>
-                <tfoot>
-                  <tr>
-                    <td colSpan={3} style={{ fontWeight: 800 }}>કુલ મૂડી સરવાળો</td>
-                    <td className="num-cell text-credit">₹{totalInvested.toLocaleString('en-IN')}</td>
-                    <td className="num-cell text-debit">₹{totalWithdrawn.toLocaleString('en-IN')}</td>
-                    {canManage && <td></td>}
-                  </tr>
-                </tfoot>
-              </table>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* ═══════════ TAB 4: AUDIT & FINANCIAL RATIOS ═══════════ */}
-      {activeTab === 'ratios' && (
-        <div className="glass-card" style={{ padding: isMobile ? '14px' : '20px', marginTop: '14px' }}>
-          <h3 className="card-title" style={{ marginBottom: '14px', borderBottom: 'none', paddingBottom: 0 }}>
-            નાણાકીય ગુણોત્તર અને ઓડિટ વિશ્લેષણ (Financial Health & Audit Ratios)
-          </h3>
-          <p style={{ color: 'var(--text-muted)', fontSize: '0.8rem', marginTop: '-10px', marginBottom: '16px' }}>
-            ધંધાની નફાકારકતા, સંચાલન કાર્યક્ષમતા અને આર્થિક સ્થિરતાનું પ્રમાણિત વિશ્લેષણ.
-          </p>
-
-          <div className="financial-ratios-grid">
-            <div className="ratio-box">
-              <div className="ratio-icon" style={{ background: 'rgba(52, 211, 153, 0.15)', color: 'var(--success)' }}>
-                <Calculator size={20} />
-              </div>
-              <div style={{ flex: 1 }}>
-                <span className="acc-kpi-title">ચોખ્ખો નફો ગુણોત્તર (Net Margin)</span>
-                <div style={{ fontSize: '1.25rem', fontWeight: 800, color: 'var(--text-main)', marginTop: '2px' }}>
-                  {netMargin.toFixed(2)}%
-                </div>
-                <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
-                  {netMargin >= 20 ? 'ઉચ્ચ નફાકારક શ્રેણી' : netMargin >= 10 ? 'મધ્યમ સ્વીકાર્ય નફો' : 'નફામાં સુધારાની જરૂર'}
-                </span>
-              </div>
-            </div>
-
-            <div className="ratio-box">
-              <div className="ratio-icon" style={{ background: 'rgba(96, 165, 250, 0.15)', color: 'var(--secondary)' }}>
-                <SlidersHorizontal size={20} />
-              </div>
-              <div style={{ flex: 1 }}>
-                <span className="acc-kpi-title">કાચો નફો ગુણોત્તર (Gross Margin)</span>
-                <div style={{ fontSize: '1.25rem', fontWeight: 800, color: 'var(--text-main)', marginTop: '2px' }}>
-                  {grossMargin.toFixed(2)}%
-                </div>
-                <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
-                  ખરીદી ખર્ચ બાદ કર્યા પછી ઉપલબ્ધ ગ્રોસ માર્જિન
-                </span>
-              </div>
-            </div>
-
-            <div className="ratio-box">
-              <div className="ratio-icon" style={{ background: 'rgba(251, 191, 36, 0.15)', color: 'var(--warning)' }}>
-                <Clock size={20} />
-              </div>
-              <div style={{ flex: 1 }}>
-                <span className="acc-kpi-title">સરેરાશ માસિક ટર્નઓવર</span>
-                <div style={{ fontSize: '1.25rem', fontWeight: 800, color: 'var(--text-main)', marginTop: '2px' }}>
-                  ₹{Math.round(avgMonthlyRev).toLocaleString('en-IN')}
-                </div>
-                <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
-                  {filteredRecords.length} મહિનાના ડેટા પર આધારિત રન-રેટ
-                </span>
-              </div>
-            </div>
-
-            <div className="ratio-box">
-              <div className="ratio-icon" style={{ background: 'rgba(167, 139, 250, 0.15)', color: 'var(--accent)' }}>
-                <TrendingUp size={20} />
-              </div>
-              <div style={{ flex: 1 }}>
-                <span className="acc-kpi-title">સૌથી વધુ આવક ધરાવતો મહિનો</span>
-                <div style={{ fontSize: '1.15rem', fontWeight: 800, color: 'var(--text-main)', marginTop: '2px' }}>
-                  {maxMonthRevRecord ? `₹${maxMonthRevRecord.revenue.toLocaleString('en-IN')}` : '-'}
-                </div>
-                <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
-                  {maxMonthRevRecord ? `તારીખ: ${maxMonthRevRecord.displayDate}` : 'કોઈ ડેટા નથી'}
-                </span>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ═══════════ MODALS ═══════════ */}
-
-      {/* Add / Edit Record Modal */}
-      <Modal
-        show={showRecordModal && !!currentBiz}
-        onClose={() => setShowRecordModal(false)}
-        title={editingRecordId ? `વાઉચર સુધારો (#${editingRecordId})` : `નવી ખાતાવહી એન્ટ્રી (${currentBiz.name})`}
-        maxWidth="720px"
-      >
-        <form onSubmit={handleSaveBusinessRecord} style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '12px' }}>
-          <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr 1fr', gap: '10px' }}>
-            <div className="form-group">
-              <label className="form-label">તારીખ *</label>
-              <input
-                type="date"
-                className="input-field"
-                value={bizDate}
-                onChange={e => setBizDate(e.target.value)}
-                required
-              />
-            </div>
-            <div className="form-group">
-              <label className="form-label">વાઉચર / બિલ નંબર</label>
-              <input
-                type="text"
-                className="input-field"
-                placeholder="દા.ત. VCH-102"
-                value={bizVoucherNo}
-                onChange={e => setBizVoucherNo(e.target.value)}
-              />
-            </div>
-            <div className="form-group">
-              <label className="form-label">ચુકવણી સ્થિતિ</label>
-              <select
-                className="input-field"
-                value={bizStatus}
-                onChange={e => setBizStatus(e.target.value as any)}
-              >
-                <option value="ચૂકવેલ">ચૂકવેલ (Settled / Paid)</option>
-                <option value="બાકી">બાકી (Pending / Due)</option>
-              </select>
-            </div>
-          </div>
-
-          <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr 1fr', gap: '10px' }}>
-            <div className="form-group">
-              <label className="form-label" style={{ color: 'var(--success)' }}>વેચાણ આવક [જમા / CR] *</label>
-              <input
-                type="number"
-                step="0.01"
-                className="input-field"
-                placeholder="0.00"
-                value={bizRevenue}
-                onChange={e => setBizRevenue(e.target.value)}
-                required
-              />
-            </div>
-            <div className="form-group">
-              <label className="form-label" style={{ color: 'var(--error)' }}>માલ ખરીદી ખર્ચ [ઉધાર / DR]</label>
-              <input
-                type="number"
-                step="0.01"
-                className="input-field"
-                placeholder="0.00"
-                value={bizCost}
-                onChange={e => setBizCost(e.target.value)}
-              />
-            </div>
-            <div className="form-group">
-              <label className="form-label" style={{ color: 'var(--error)' }}>સંચાલન ખર્ચ [ઉધાર / DR]</label>
-              <input
-                type="number"
-                step="0.01"
-                className="input-field"
-                placeholder="0.00"
-                value={bizExpenses}
-                onChange={e => setBizExpenses(e.target.value)}
-              />
-            </div>
-          </div>
-
-          <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 2fr', gap: '10px' }}>
-            <div className="form-group">
-              <label className="form-label">ચુકવણી પદ્ધતિ (Mode)</label>
-              <select
-                className="input-field"
-                value={bizPaymentMode}
-                onChange={e => setBizPaymentMode(e.target.value)}
-              >
-                <option value="રોકડ (Cash)">રોકડ (Cash)</option>
-                <option value="બેંક ટ્રાન્સફર (NEFT/RTGS)">બેંક ટ્રાન્સફર (NEFT/RTGS)</option>
-                <option value="UPI / QR કોડ">UPI / QR કોડ</option>
-                <option value="ચેક (Cheque)">ચેક (Cheque)</option>
-                <option value="ક્રેડિટ / ઉધાર">ક્રેડિટ / ઉધાર</option>
-              </select>
-            </div>
-            <div className="form-group">
-              <label className="form-label">વિગત / શેરો (Particulars / Notes)</label>
-              <input
-                type="text"
-                className="input-field"
-                placeholder="પાર્ટીનું નામ, માલની વિગત કે ચૂકવણી નોંધ..."
-                value={bizParticulars}
-                onChange={e => setBizParticulars(e.target.value)}
-              />
-            </div>
-          </div>
-
-          {/* Dynamic Global Custom Columns */}
-          {currentBiz.custom_columns && currentBiz.custom_columns.length > 0 && (
-            <div style={{ borderTop: '1px solid var(--border-glass)', paddingTop: '10px', marginTop: '6px' }}>
-              <label className="form-label" style={{ marginBottom: '8px', display: 'block', color: 'var(--secondary)' }}>
-                વ્યવસાયિક ખાતા કોલમો (Custom Columns)
-              </label>
-              <div className="form-grid">
-                {currentBiz.custom_columns.map((col: string) => (
-                  <div className="form-group" key={col}>
-                    <label className="form-label">{col}</label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      className="input-field"
-                      placeholder="0.00"
-                      value={globalCustomValues[col] || ''}
-                      onChange={e => setGlobalCustomValues({ ...globalCustomValues, [col]: e.target.value })}
+          {/* TAB 1: GENERAL LEDGER */}
+          {activeTab === 'ledger' && (
+            <div className="page-stack" style={{ gap: 14 }}>
+              <div className="mh-card no-print" style={{ padding: 12, display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', justifyContent: 'space-between' }}>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, flex: 1, minWidth: 220 }}>
+                  <div style={{ flex: '1 1 220px', maxWidth: 320 }}>
+                    <Input
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder={t('searchVouchers')}
+                      leftIcon={<Search size={15} />}
                     />
                   </div>
-                ))}
+                  <div style={{ minWidth: 160 }}>
+                    <Select value={periodFilter} onChange={(e) => setPeriodFilter(e.target.value as any)}>
+                      <option value="all">{t('periodAll')}</option>
+                      <option value="30days">{t('period30d')}</option>
+                      <option value="6months">{t('period6m')}</option>
+                      <option value="fy_current">{t('periodFyCur')}</option>
+                      <option value="fy_prev">{t('periodFyPrev')}</option>
+                    </Select>
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  {isAdmin && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      leftIcon={<Plus size={14} />}
+                      onClick={() => setShowAddColumnDrawer(true)}
+                    >
+                      {t('newColumn')}
+                    </Button>
+                  )}
+
+                  <SegmentedTabs
+                    value={viewMode}
+                    onChange={setViewMode}
+                    options={[
+                      { value: 'table', label: t('viewTable'), icon: <TableIcon size={14} /> },
+                      { value: 'cards', label: t('viewCards'), icon: <LayoutGrid size={14} /> },
+                    ]}
+                  />
+                </div>
+              </div>
+
+              {viewMode === 'table' ? (
+                <DataTable
+                  rows={processedRecords}
+                  columns={ledgerColumns}
+                  getRowKey={(r) => r.id}
+                  onRowClick={(r) => setInspectRecord(r)}
+                  showToolbar
+                  columnsLabel={t('columns')}
+                  exportLabel={t('exportCsv')}
+                  onExport={() =>
+                    exportToCSV(
+                      `${currentBiz.name}-ledger.csv`,
+                      [t('colDate'), t('colVoucher'), t('colParticulars'), t('colSales'), t('colPurchase'), t('colExpense'), t('colNetProfit'), t('colStatus')],
+                      processedRecords.map((r) => [
+                        r.date,
+                        r.voucher,
+                        r.particulars,
+                        r.revenue,
+                        r.cost,
+                        r.expenses,
+                        r.profit,
+                        r.status,
+                      ])
+                    )
+                  }
+                  emptyState={
+                    <EmptyState
+                      icon={BookOpen}
+                      message={t('noResults')}
+                      actionLabel={canManage ? t('voucherEntry') : undefined}
+                      onAction={canManage ? handleOpenAddRecord : undefined}
+                    />
+                  }
+                />
+              ) : (
+                <>
+                  {processedRecords.length === 0 ? (
+                    <div className="mh-card">
+                      <EmptyState icon={BookOpen} message={t('noResults')} />
+                    </div>
+                  ) : (
+                    <div
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 310px), 1fr))',
+                        gap: 14,
+                      }}
+                    >
+                      {processedRecords.map((r) => (
+                        <VoucherCard
+                          key={r.id}
+                          date={r.date}
+                          voucherNo={r.voucher}
+                          particulars={r.particulars}
+                          sales={r.revenue}
+                          purchase={r.cost}
+                          expense={r.expenses}
+                          netProfit={r.profit}
+                          marginPct={r.margin}
+                          status={r.status}
+                          paymentMode={r.mode}
+                          salesLabel={t('colSales')}
+                          purchaseLabel={t('colPurchase')}
+                          expenseLabel={t('colExpense')}
+                          netLabel={t('colNetProfit')}
+                          verifiedLabel={t('statusPaid')}
+                          pendingLabel={t('statusPending')}
+                          canManage={canManage}
+                          editLabel={t('edit')}
+                          deleteLabel={t('delete')}
+                          onClick={() => setInspectRecord(r)}
+                          onEdit={() => handleOpenEditRecord(r)}
+                          onDelete={() => setConfirmDeleteRecId(r.id)}
+                        />
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Clean Aligned Totals Bar for Card View */}
+                  {processedRecords.length > 0 && (
+                    <div
+                      className="mh-card"
+                      style={{
+                        padding: '14px 18px',
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: 12,
+                      }}
+                    >
+                      <span style={{ fontWeight: 700 }}>{t('totalsRow')} ({processedRecords.length})</span>
+                      <div style={{ display: 'flex', gap: 18, flexWrap: 'wrap' }} className="tabular-nums">
+                        <span className="text-credit" style={{ fontWeight: 700 }}>{formatINR(totalRev)}</span>
+                        <span style={{ fontWeight: 600 }}>{formatINR(totalPurchases)}</span>
+                        <span className="text-debit" style={{ fontWeight: 600 }}>{formatINR(totalOperatingExp)}</span>
+                        <span style={{ fontWeight: 800, color: netProfit >= 0 ? 'var(--income)' : 'var(--expense)' }}>
+                          {formatINR(netProfit, { showSign: true })}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
+          {/* TAB 2: PROFIT & LOSS */}
+          {activeTab === 'pl_statement' && (
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 340px), 1fr))', gap: 16 }}>
+              <div className="mh-card" style={{ padding: 20 }}>
+                <h3 className="type-h2" style={{ marginBottom: 12 }}>{t('tabPL')}</h3>
+                <BarComparisonChart
+                  data={[...processedRecords]
+                    .reverse()
+                    .slice(-8)
+                    .map((r) => ({
+                      label: formatDisplayDate(r.date, language).slice(0, 6),
+                      income: r.revenue,
+                      expense: r.cost + r.expenses,
+                    }))}
+                />
+              </div>
+
+              <div className="mh-card" style={{ padding: 20 }}>
+                <h3 className="type-h2" style={{ marginBottom: 14 }}>{t('grossProfit')} & {t('netProfit')}</h3>
+                <WaterfallChart
+                  steps={[
+                    { label: t('monthlySales'), value: totalRev, tone: 'income' },
+                    { label: t('purchasesCogs'), value: totalPurchases, tone: 'expense' },
+                    { label: t('grossProfit'), value: grossProfit, tone: 'neutral' },
+                    { label: t('operatingExpense'), value: totalOperatingExp, tone: 'expense' },
+                    { label: t('netProfit'), value: netProfit, tone: 'neutral' },
+                  ]}
+                />
               </div>
             </div>
           )}
 
-          {/* Additional Dynamic Tags */}
-          <div style={{ border: '1px solid var(--border-glass)', borderRadius: 'var(--radius-md)', padding: '12px', marginTop: '6px', background: 'var(--bg-input)' }}>
-            <label className="form-label" style={{ marginBottom: '6px', display: 'block' }}>
-              વિશેષ વિગતો (Additional Custom Fields)
-            </label>
-            {customFields.length > 0 && (
-              <div style={{ marginBottom: '8px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                {customFields.map((f, i) => (
-                  <div key={i} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: 'var(--bg-surface)', padding: '6px 10px', borderRadius: 'var(--radius-sm)', fontSize: '0.8rem' }}>
-                    <span><strong>{f.key}:</strong> {f.value}</span>
-                    <button type="button" onClick={() => handleRemoveCustomField(i)} className="btn-icon" style={{ color: 'var(--error)', width: '24px', height: '24px' }}>
-                      <Trash2 size={12} />
-                    </button>
-                  </div>
-                ))}
+          {/* TAB 3: CAPITAL & INVESTMENT */}
+          {activeTab === 'capital' && (
+            <div className="page-stack">
+              <div className="toolbar-row">
+                <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap' }}>
+                  <Badge tone="income">{t('invested')}: {formatINR(totalInvested)}</Badge>
+                  <Badge tone="expense">{t('withdrawn')}: {formatINR(totalWithdrawn)}</Badge>
+                  <Badge tone="asset">{t('netCapital')}: {formatINR(netCapitalInHand)}</Badge>
+                </div>
+                {canManage && (
+                  <Button variant="primary" size="sm" leftIcon={<Plus size={15} />} onClick={openNewInvDrawer}>
+                    {t('addCapitalEntry')}
+                  </Button>
+                )}
               </div>
-            )}
-            <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
-              <input
-                type="text"
-                className="input-field"
-                placeholder="ફીલ્ડ નામ (દા.ત. જીએસટી, કમિશન)"
-                value={newFieldName}
-                onChange={e => setNewFieldName(e.target.value)}
-                style={{ flex: 1, minWidth: 0, padding: '8px 10px', fontSize: '0.8rem' }}
+
+              {partnerBreakdown.length > 0 && (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
+                  {partnerBreakdown.map((p) => (
+                    <div key={p.name} className="mh-card" style={{ padding: 16 }}>
+                      <div style={{ fontWeight: 700, marginBottom: 6 }}>{p.name}</div>
+                      <div className="type-caption tabular-nums">
+                        {t('invested')}: {formatINR(p.invested)} · {t('withdrawn')}: {formatINR(p.withdrawn)}
+                      </div>
+                      <div className="tabular-nums" style={{ marginTop: 6, fontWeight: 800, color: p.net >= 0 ? 'var(--income)' : 'var(--expense)' }}>
+                        {formatINR(p.net, { showSign: true })}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <DataTable
+                rows={investments}
+                getRowKey={(i) => i.id}
+                columns={[
+                  {
+                    key: 'date',
+                    header: t('colDate'),
+                    sortValue: (i) => i.date,
+                    render: (i) => formatDisplayDate(i.date, language),
+                  },
+                  {
+                    key: 'person',
+                    header: t('operator'),
+                    sortValue: (i) => i.person_name,
+                    render: (i) => <span style={{ fontWeight: 600 }}>{i.person_name}</span>,
+                  },
+                  {
+                    key: 'type',
+                    header: t('accountType'),
+                    render: (i) => (
+                      <Badge tone={i.type === 'INVESTMENT' ? 'income' : 'expense'}>
+                        {i.type === 'INVESTMENT' ? t('invested') : t('withdrawn')}
+                      </Badge>
+                    ),
+                  },
+                  {
+                    key: 'amount',
+                    header: t('balance'),
+                    align: 'right',
+                    sortValue: (i) => i.amount,
+                    render: (i) => (
+                      <span className={`tabular-nums ${i.type === 'INVESTMENT' ? 'text-credit' : 'text-debit'}`} style={{ fontWeight: 700 }}>
+                        {formatINR(i.type === 'INVESTMENT' ? i.amount : -i.amount, { showSign: true })}
+                      </span>
+                    ),
+                  },
+                  {
+                    key: 'act',
+                    header: '',
+                    align: 'right',
+                    render: (i) =>
+                      canManage ? (
+                        <DropdownMenu
+                          items={[
+                            {
+                              label: t('delete'),
+                              icon: <Trash2 size={14} />,
+                              danger: true,
+                              onClick: () => setConfirmDeleteInvId(i.id),
+                            },
+                          ]}
+                        />
+                      ) : null,
+                  },
+                ]}
+                emptyState={<EmptyState icon={Coins} message={t('noResults')} />}
               />
-              <input
-                type="number"
-                step="0.01"
-                className="input-field"
-                placeholder="રકમ"
-                value={newFieldValue}
-                onChange={e => setNewFieldValue(e.target.value)}
-                style={{ flex: 1, minWidth: 0, padding: '8px 10px', fontSize: '0.8rem' }}
-              />
-              <button type="button" className="btn btn-secondary btn-sm" onClick={handleAddCustomField}>
-                <Plus size={14} />
-              </button>
             </div>
-          </div>
+          )}
 
-          {/* Realtime Calculation Preview */}
-          <div style={{ background: modalNetProfit >= 0 ? 'rgba(52, 211, 153, 0.08)' : 'rgba(248, 113, 113, 0.08)', border: `1px solid ${modalNetProfit >= 0 ? 'rgba(52, 211, 153, 0.3)' : 'rgba(248, 113, 113, 0.3)'}`, borderRadius: 'var(--radius-md)', padding: '10px 14px', marginTop: '6px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span style={{ fontSize: '0.82rem', fontWeight: 600 }}>
-              ગણતરી સારાંશ: ચોખ્ખો નફો
-            </span>
-            <span style={{ fontSize: '1rem', fontWeight: 800, color: modalNetProfit >= 0 ? 'var(--success)' : 'var(--error)' }}>
-              ₹{modalNetProfit.toLocaleString('en-IN')} (માર્જિન: {modalMargin}%)
-            </span>
-          </div>
+          {/* TAB 4: AUDIT TRAIL & RATIOS */}
+          {activeTab === 'ratios' && (
+            <div className="kpi-grid-4">
+              <KpiTile label={`${t('netProfit')} ${t('margin')}`} value={netMargin} isCurrency={false} subtext={`${netMargin.toFixed(2)}%`} />
+              <KpiTile label={`${t('grossProfit')} ${t('margin')}`} value={grossMargin} isCurrency={false} subtext={`${grossMargin.toFixed(2)}%`} />
+              <KpiTile label={t('avgPerVoucher')} value={avgMonthlyRev} subtext={`${processedRecords.length} ${t('entries')}`} />
+              <KpiTile
+                label={t('monthlySales')}
+                value={maxMonthRevRecord?.revenue || 0}
+                subtext={maxMonthRevRecord ? formatDisplayDate(maxMonthRevRecord.date, language) : '—'}
+              />
+            </div>
+          )}
+        </>
+      )}
 
-          <div className="modal-footer">
-            <button type="button" className="btn btn-secondary" onClick={() => setShowRecordModal(false)}>રદ</button>
-            <button type="submit" className="btn btn-primary" disabled={actionLoading}>
-              {editingRecordId ? 'સુધારો સાચવો' : 'ખાતાવહીમાં નોંધો'}
-            </button>
-          </div>
-        </form>
-      </Modal>
-
-      {/* Add Investment Modal */}
-      <Modal show={showInvModal && !!currentBiz} onClose={() => setShowInvModal(false)} title="મૂડી રોકાણ / ઉપાડ નોંધ" maxWidth="480px">
-        <form onSubmit={handleAddInvestment} style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '12px' }}>
-          <div className="form-group">
-            <label className="form-label">વ્યક્તિ / ભાગીદારનું નામ *</label>
-            <input
-              type="text"
-              className="input-field"
-              placeholder="દા.ત. કેયુરભાઈ, જયેશભાઈ"
-              value={invPersonName}
-              onChange={e => setInvPersonName(e.target.value)}
-              required
-            />
-          </div>
-          <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: '10px' }}>
-            <div className="form-group">
-              <label className="form-label">વ્યવહાર પ્રકાર *</label>
-              <select
-                className="input-field"
-                value={invType}
-                onChange={e => setInvType(e.target.value as "INVESTMENT" | "WITHDRAWAL")}
-                required
+      {/* Inspect Voucher Drawer */}
+      <Drawer
+        open={Boolean(inspectRecord)}
+        onClose={() => setInspectRecord(null)}
+        title={inspectRecord ? `${inspectRecord.voucher} · ${currentBiz.name}` : ''}
+        subtitle={inspectRecord ? formatDisplayDate(inspectRecord.date, language) : ''}
+        footer={
+          canManage && inspectRecord ? (
+            <>
+              <Button variant="danger" size="sm" leftIcon={<Trash2 size={14} />} onClick={() => setConfirmDeleteRecId(inspectRecord.id)}>
+                {t('delete')}
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                leftIcon={<Edit3 size={14} />}
+                onClick={() => {
+                  const rec = inspectRecord;
+                  setInspectRecord(null);
+                  handleOpenEditRecord(rec);
+                }}
               >
-                <option value="INVESTMENT">રોકાણ (Capital Inflow / જમા)</option>
-                <option value="WITHDRAWAL">ઉપાડ (Drawings / ઉધાર)</option>
-              </select>
+                {t('edit')}
+              </Button>
+            </>
+          ) : undefined
+        }
+      >
+        {inspectRecord && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+            <div className="mh-card" style={{ padding: 16, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+              <div>
+                <div className="type-caption">{t('colSales')}</div>
+                <div className="tabular-nums text-credit" style={{ fontWeight: 700, fontSize: '1.1rem' }}>
+                  {formatINR(inspectRecord.revenue)}
+                </div>
+              </div>
+              <div>
+                <div className="type-caption">{t('colPurchase')}</div>
+                <div className="tabular-nums" style={{ fontWeight: 700, fontSize: '1.1rem' }}>
+                  {formatINR(inspectRecord.cost)}
+                </div>
+              </div>
+              <div>
+                <div className="type-caption">{t('colExpense')}</div>
+                <div className="tabular-nums text-debit" style={{ fontWeight: 700, fontSize: '1.1rem' }}>
+                  {formatINR(inspectRecord.expenses)}
+                </div>
+              </div>
+              <div>
+                <div className="type-caption">{t('colNetProfit')}</div>
+                <div className="tabular-nums" style={{ fontWeight: 800, fontSize: '1.1rem', color: inspectRecord.profit >= 0 ? 'var(--income)' : 'var(--expense)' }}>
+                  {formatINR(inspectRecord.profit, { showSign: true })} ({inspectRecord.margin.toFixed(1)}%)
+                </div>
+              </div>
             </div>
-            <div className="form-group">
-              <label className="form-label">તારીખ *</label>
-              <input
-                type="date"
-                className="input-field"
-                value={invDate}
-                onChange={e => setInvDate(e.target.value)}
+
+            <div className="mh-card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                <span className="type-caption">{t('colMode')}</span>
+                <span style={{ fontWeight: 600 }}>{inspectRecord.mode}</span>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                <span className="type-caption">{t('colStatus')}</span>
+                <Badge tone={inspectRecord.status === 'ચૂકવેલ' ? 'income' : 'liability'}>
+                  {inspectRecord.status === 'ચૂકવેલ' ? t('statusPaid') : t('statusPending')}
+                </Badge>
+              </div>
+              <div>
+                <div className="type-caption">{t('colParticulars')}</div>
+                <div style={{ marginTop: 4 }}>{inspectRecord.particulars || '—'}</div>
+              </div>
+            </div>
+          </div>
+        )}
+      </Drawer>
+
+      {/* Add / Edit Voucher Drawer */}
+      <Drawer
+        open={showRecordDrawer}
+        onClose={() => {
+          if (isVoucherDirty && !saveRecordMut.isPending) {
+            setShowDiscardConfirm(() => () => {
+              setInitialRecordSnap(null);
+              setShowRecordDrawer(false);
+            });
+          } else {
+            setInitialRecordSnap(null);
+            setShowRecordDrawer(false);
+          }
+        }}
+        title={editingRecordId ? `${t('edit')} · ${bizVoucherNo}` : `${t('voucherEntry')} · ${currentBiz.name}`}
+        maxWidth={640}
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              onClick={() => {
+                if (isVoucherDirty && !saveRecordMut.isPending) {
+                  setShowDiscardConfirm(() => () => {
+                    setInitialRecordSnap(null);
+                    setShowRecordDrawer(false);
+                  });
+                } else {
+                  setInitialRecordSnap(null);
+                  setShowRecordDrawer(false);
+                }
+              }}
+            >
+              {t('cancel')}
+            </Button>
+            <Button
+              type="submit"
+              form="biz-voucher-form"
+              variant="primary"
+              loading={saveRecordMut.isPending}
+            >
+              {t('save')}
+            </Button>
+          </>
+        }
+      >
+        <form
+          id="biz-voucher-form"
+          onSubmit={handleSaveRecord}
+          onKeyDown={(e) => {
+            if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+              e.preventDefault();
+              void handleSaveRecord();
+            }
+          }}
+          style={{ display: 'flex', flexDirection: 'column', gap: 18 }}
+        >
+          {recordError && <InlineBanner tone="error" message={recordError} />}
+
+          {/* Section 1: Date & Voucher */}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div className="type-overline">1 · {t('colDate')} & {t('colVoucher')}</div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
+              <DatePickerWithPresets
+                label={t('colDate')}
+                value={bizDate}
+                onChange={(v) => setBizDate(v)}
+                todayLabel={t('today')}
+                yesterdayLabel={t('yesterday')}
                 required
+              />
+              <Input
+                large
+                label={t('colVoucher')}
+                value={bizVoucherNo}
+                readOnly
+                style={{ opacity: 0.78, cursor: 'default' }}
+              />
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <label className="mh-label">{t('colStatus')}</label>
+              <SegmentedTabs
+                value={bizStatus}
+                onChange={(v) => setBizStatus(v)}
+                options={[
+                  { value: 'ચૂકવેલ', label: t('statusPaid') },
+                  { value: 'બાકી', label: t('statusPending') },
+                ]}
               />
             </div>
           </div>
-          <div className="form-group">
-            <label className="form-label">રકમ (₹) *</label>
-            <input
-              type="number"
-              step="0.01"
-              className="input-field"
-              placeholder="0.00"
-              value={invAmount}
-              onChange={e => setInvAmount(e.target.value)}
-              required
-            />
-          </div>
-          <div className="modal-footer">
-            <button type="button" className="btn btn-secondary" onClick={() => setShowInvModal(false)}>રદ</button>
-            <button type="submit" className="btn btn-primary" disabled={actionLoading}>સાચવો</button>
-          </div>
-        </form>
-      </Modal>
 
-      {/* Add Column Modal */}
-      <Modal show={showAddColumnModal && !!currentBiz} onClose={() => setShowAddColumnModal(false)} title="ખાતાવહીમાં નવી કાયમી કોલમ ઉમેરો" maxWidth="420px">
-        <form onSubmit={handleAddGlobalColumn} style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '12px' }}>
-          <div className="form-group">
-            <label className="form-label">કોલમનું નામ *</label>
-            <input
-              type="text"
-              className="input-field"
-              placeholder="દા.ત. Diamond Duty, જીએસટી, કમિશન"
-              value={newGlobalColumnName}
-              onChange={e => setNewGlobalColumnName(e.target.value)}
-              required
-            />
-            <small style={{ color: 'var(--text-muted)', fontSize: '0.72rem', marginTop: '4px', display: 'block' }}>
-              આ કોલમ આ વ્યવસાયના દરેક માસિક પત્રકમાં કાયમી રીતે દેખાશે.
-            </small>
+          {/* Section 2: Amounts */}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12, paddingTop: 10, borderTop: '1px solid var(--border)' }}>
+            <div className="type-overline">2 · {t('balance')}</div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 12 }}>
+              <AmountInput
+                label={t('colSales')}
+                value={bizRevenue}
+                onChangeValue={(v) => setBizRevenue(v)}
+              />
+              <AmountInput
+                label={t('colPurchase')}
+                value={bizCost}
+                onChangeValue={(v) => setBizCost(v)}
+              />
+              <AmountInput
+                label={t('colExpense')}
+                value={bizExpenses}
+                onChangeValue={(v) => setBizExpenses(v)}
+              />
+            </div>
           </div>
-          <div className="modal-footer">
-            <button type="button" className="btn btn-secondary" onClick={() => setShowAddColumnModal(false)}>રદ</button>
-            <button type="submit" className="btn btn-primary" disabled={actionLoading}>કોલમ ઉમેરો</button>
+
+          {/* Section 3: Payment Mode & Particulars */}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12, paddingTop: 10, borderTop: '1px solid var(--border)' }}>
+            <div className="type-overline">3 · {t('colMode')} & {t('colParticulars')}</div>
+            <ChipSelector
+              label={t('colMode')}
+              value={bizPaymentMode}
+              onChange={(v) => setBizPaymentMode(v)}
+              options={[
+                { value: 'રોકડ (Cash)', label: 'Cash' },
+                { value: 'બેંક ટ્રાન્સફર (NEFT/RTGS)', label: 'Bank' },
+                { value: 'UPI / QR કોડ', label: 'UPI' },
+                { value: 'ચેક (Cheque)', label: 'Cheque' },
+                { value: 'ક્રેડિટ / ઉધાર', label: 'Credit' },
+              ]}
+            />
+            <Input
+              large
+              label={t('colParticulars')}
+              value={bizParticulars}
+              onChange={(e) => setBizParticulars(e.target.value)}
+              placeholder="..."
+            />
+          </div>
+
+          {currentBiz.custom_columns && currentBiz.custom_columns.length > 0 && (
+            <div className="mh-card" style={{ padding: 14, display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 10 }}>
+              {currentBiz.custom_columns.map((col) => (
+                <Input
+                  key={col}
+                  large
+                  label={col}
+                  type="number"
+                  step="0.01"
+                  value={globalCustomValues[col] || ''}
+                  onChange={(e) => setGlobalCustomValues({ ...globalCustomValues, [col]: e.target.value })}
+                />
+              ))}
+            </div>
+          )}
+
+          {/* Extra fields */}
+          <div className="mh-card" style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {customFields.map((f, idx) => (
+              <div key={idx} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.84rem' }}>
+                <span><strong>{f.key}:</strong> {f.value}</span>
+                <IconButton variant="ghost" label={t('delete')} onClick={() => setCustomFields((p) => p.filter((_, i) => i !== idx))}>
+                  <Trash2 size={14} />
+                </IconButton>
+              </div>
+            ))}
+            <div style={{ display: 'flex', gap: 8 }}>
+              <input className="mh-input" placeholder="Field" value={newFieldName} onChange={(e) => setNewFieldName(e.target.value)} />
+              <input className="mh-input" placeholder="Value" value={newFieldValue} onChange={(e) => setNewFieldValue(e.target.value)} />
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => {
+                  if (!newFieldName.trim() || !newFieldValue.trim()) return;
+                  setCustomFields((p) => [...p, { key: newFieldName.trim(), value: newFieldValue.trim() }]);
+                  setNewFieldName('');
+                  setNewFieldValue('');
+                }}
+              >
+                <Plus size={14} />
+              </Button>
+            </div>
+          </div>
+
+          {/* Live Preview Strip */}
+          <div
+            className="mh-card"
+            style={{
+              padding: '12px 16px',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              background: modalNetProfit >= 0 ? 'var(--income-tint)' : 'var(--expense-tint)',
+            }}
+          >
+            <span style={{ fontWeight: 600 }}>{t('colNetProfit')}</span>
+            <span className="amt-cell" style={{ fontWeight: 800, color: modalNetProfit >= 0 ? 'var(--income)' : 'var(--expense)' }}>
+              {formatPaiseINR(toPaise(modalNetProfit), { showSign: true })} · {t('margin')} {modalMargin}%
+            </span>
           </div>
         </form>
-      </Modal>
+      </Drawer>
+
+      {/* Capital Entry Drawer */}
+      <Drawer
+        open={showInvDrawer}
+        onClose={requestCloseInvDrawer}
+        title={t('addCapitalEntry')}
+        maxWidth={460}
+        footer={
+          <>
+            <Button variant="secondary" onClick={requestCloseInvDrawer}>{t('cancel')}</Button>
+            <Button type="submit" form="biz-cap-form" variant="primary" loading={saveInvMut.isPending}>{t('save')}</Button>
+          </>
+        }
+      >
+        <form
+          id="biz-cap-form"
+          onSubmit={handleSaveInvestment}
+          onKeyDown={(e) => {
+            if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+              e.preventDefault();
+              void handleSaveInvestment();
+            }
+          }}
+          style={{ display: 'flex', flexDirection: 'column', gap: 16 }}
+        >
+          {invError && <InlineBanner tone="error" message={invError} />}
+          <SearchableCombobox
+            label={t('operator')}
+            value={invPersonName}
+            onChange={setInvPersonName}
+            options={Array.from(new Set(investments.map((i) => i.person_name).filter(Boolean)))}
+            required
+          />
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <label className="mh-label">{t('accountType')}</label>
+            <SegmentedTabs
+              value={invType}
+              onChange={setInvType}
+              options={[
+                { value: 'INVESTMENT', label: t('invested') },
+                { value: 'WITHDRAWAL', label: t('withdrawn') },
+              ]}
+            />
+          </div>
+          <DatePickerWithPresets
+            label={t('colDate')}
+            value={invDate}
+            onChange={setInvDate}
+            todayLabel={t('today')}
+            yesterdayLabel={t('yesterday')}
+            required
+          />
+          <AmountInput label={t('balance')} value={invAmount} onChangeValue={setInvAmount} required />
+
+          <div className="mh-card" style={{ padding: '12px 14px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: 'var(--bg-subtle)' }}>
+            <span className="type-caption">{t('netCapital')}</span>
+            <span className="amt-cell" style={{ fontWeight: 700 }}>
+              {formatPaiseINR(
+                toPaise(netCapitalInHand) +
+                  (invType === 'INVESTMENT' ? toPaise(invAmount || '0') : -toPaise(invAmount || '0')),
+                { showSign: true }
+              )}
+            </span>
+          </div>
+        </form>
+      </Drawer>
+
+      {/* Add Column Drawer */}
+      <Drawer open={showAddColumnDrawer} onClose={() => setShowAddColumnDrawer(false)} title={t('newColumn')} maxWidth={420}>
+        <form onSubmit={handleAddGlobalColumn} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <Input large label={t('newColumn')} value={newGlobalColumnName} onChange={(e) => setNewGlobalColumnName(e.target.value)} required />
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
+            <Button variant="secondary" onClick={() => setShowAddColumnDrawer(false)}>{t('cancel')}</Button>
+            <Button type="submit" variant="primary" loading={colSaving}>{t('save')}</Button>
+          </div>
+        </form>
+      </Drawer>
+
+      <ConfirmDialog
+        open={confirmDeleteRecId !== null}
+        onClose={() => setConfirmDeleteRecId(null)}
+        onConfirm={handleConfirmDeleteRecord}
+        title={t('deleteEntryTitle')}
+        description={(() => {
+          const rec = processedRecords.find((r) => r.id === confirmDeleteRecId);
+          return rec
+            ? `${t('deleteEntryDescPrefix')} "${rec.voucher}" (${formatPaiseINR(toPaise(rec.revenue || rec.cost || rec.expenses))}, ${formatDisplayDate(rec.date, language)})? ${t('deleteIrreversibleNote')}`
+            : t('deleteIrreversibleNote');
+        })()}
+        confirmLabel={t('delete')}
+        cancelLabel={t('cancel')}
+        loading={deleteRecordMut.isPending}
+      />
+
+      <ConfirmDialog
+        open={confirmDeleteInvId !== null}
+        onClose={() => setConfirmDeleteInvId(null)}
+        onConfirm={handleConfirmDeleteInv}
+        title={t('deleteEntryTitle')}
+        description={(() => {
+          const inv = investments.find((i) => i.id === confirmDeleteInvId);
+          return inv
+            ? `${t('deleteEntryDescPrefix')} "${inv.person_name}" (${formatPaiseINR(toPaise(inv.amount))}, ${formatDisplayDate(inv.date, language)})? ${t('deleteIrreversibleNote')}`
+            : t('deleteIrreversibleNote');
+        })()}
+        confirmLabel={t('delete')}
+        cancelLabel={t('cancel')}
+        loading={deleteInvMut.isPending}
+      />
+
+      <ConfirmDialog
+        open={Boolean(showDiscardConfirm)}
+        onClose={() => setShowDiscardConfirm(null)}
+        onConfirm={() => {
+          showDiscardConfirm?.();
+          setShowDiscardConfirm(null);
+        }}
+        title={t('discardTitle')}
+        description={t('discardDesc')}
+        confirmLabel={t('discardConfirm')}
+        cancelLabel={t('keepEditing')}
+      />
     </div>
   );
 }

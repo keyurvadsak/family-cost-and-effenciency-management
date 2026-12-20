@@ -6,6 +6,7 @@ from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.orm import Session
 from database import get_db
+from cache_utils import user_cache
 import models
 import schemas
 
@@ -54,11 +55,31 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
         token_data = schemas.TokenData(username=username, role=payload.get("role"))
     except JWTError:
         raise credentials_exception
-        
+
+    cached = user_cache.get(f"user:{token_data.username}")
+    if cached is not None:
+        return cached
+
     user = db.query(models.User).filter(models.User.username == token_data.username).first()
     if user is None:
         raise credentials_exception
-    return user
+
+    # Store lightweight detached snapshot so subsequent requests skip DB roundtrip
+    snapshot = models.User(
+        id=user.id,
+        username=user.username,
+        hashed_password="",
+        role=user.role,
+        created_at=user.created_at,
+    )
+    user_cache.set(f"user:{token_data.username}", snapshot)
+    return snapshot
+
+def invalidate_user_cache(username: Optional[str] = None) -> None:
+    if username:
+        user_cache.invalidate(f"user:{username}")
+    else:
+        user_cache.invalidate()
 
 def get_current_admin(current_user: models.User = Depends(get_current_user)) -> models.User:
     if current_user.role != "admin":

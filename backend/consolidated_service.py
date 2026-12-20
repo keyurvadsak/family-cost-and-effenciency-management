@@ -3,10 +3,28 @@ import io
 import hashlib
 from datetime import datetime, date
 from typing import Dict, Any, List, Tuple, Set, Optional
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 from sqlalchemy import func, distinct
 
 import models
+from cache_utils import consolidated_cache
+
+_accounts_synced: bool = False
+
+
+def invalidate_consolidated_cache() -> None:
+    """Clear all cached consolidated trees, statements, and summaries."""
+    global _accounts_synced
+    _accounts_synced = False
+    consolidated_cache.invalidate()
+
+
+def ensure_accounts_synced(db: Session) -> None:
+    """Sync chart of accounts once per process/mutation instead of on every GET."""
+    global _accounts_synced
+    if not _accounts_synced:
+        sync_consolidated_accounts(db)
+        _accounts_synced = True
 
 # ═══════════════════════════════════════════════════════════════════════════
 # DEFAULT DICTIONARIES & HEURISTICS (Used as baseline seeds / fallbacks)
@@ -92,18 +110,6 @@ def infer_business_stream(full_name: str) -> str:
         return parts[1]
     return "અન્ય વ્યવસાય / આવક"
 
-def get_dynamic_gujarati_label(full_name: str, leaf_name: str, db: Optional[Session] = None) -> str:
-    """Fetches custom user label from database if available, else standard fallback."""
-    if db:
-        acc = db.query(models.ConsolidatedAccount).filter(models.ConsolidatedAccount.full_name == full_name).first()
-        if acc and acc.gujarati_name:
-            return acc.gujarati_name
-    return (
-        DEFAULT_GUJARATI_MAP.get(full_name.upper()) or
-        DEFAULT_GUJARATI_MAP.get(leaf_name.upper()) or
-        leaf_name
-    )
-
 def sync_consolidated_accounts(db: Session) -> int:
     """
     100% Dynamic Account Synchronizer:
@@ -164,6 +170,7 @@ def sync_consolidated_accounts(db: Session) -> int:
 
     if added_count > 0:
         db.commit()
+        consolidated_cache.invalidate()
 
     return added_count
 
@@ -429,6 +436,9 @@ def process_consolidated_csv(
 
     # Automatically synchronize any newly discovered accounts into models.ConsolidatedAccount
     sync_consolidated_accounts(db)
+    invalidate_consolidated_cache()
+    global _accounts_synced
+    _accounts_synced = True
 
     total_in_file = len(tx_groups)
     new_added = len(new_tx_models)
@@ -449,25 +459,6 @@ def process_consolidated_csv(
         "date_min": d_min,
         "date_max": d_max
     }
-
-
-def infer_account_type(root_name: str, path: str) -> Tuple[str, int]:
-    root_upper = root_name.upper()
-    if 'ASSET' in root_upper:
-        return 'Asset', 1
-    elif 'EXPENSE' in root_upper:
-        return 'Expense', 1
-    elif 'INCOME' in root_upper or 'REVENUE' in root_upper:
-        return 'Income', -1
-    elif 'LIABILIT' in root_upper:
-        return 'Liability', -1
-    elif 'CAPITAL' in root_upper or 'EQUITY' in root_upper:
-        return 'Equity', -1
-    elif 'BANK' in root_upper or 'OLD-MONEY' in root_upper:
-        return 'Bank', 1
-    elif 'CASH' in root_upper:
-        return 'Cash', 1
-    return 'Asset', 1
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -539,7 +530,11 @@ def get_accounts_tree_data(db: Session) -> List[Dict[str, Any]]:
     Dynamic Hierarchical Tree Builder for Chart of Accounts.
     Reads directly from database splits and models.ConsolidatedAccount.
     """
-    sync_consolidated_accounts(db)
+    cached = consolidated_cache.get("accounts_tree")
+    if cached is not None:
+        return cached
+
+    ensure_accounts_synced(db)
 
     rows = db.query(
         models.ConsolidatedSplit.account_name,
@@ -548,6 +543,7 @@ def get_accounts_tree_data(db: Session) -> List[Dict[str, Any]]:
     ).group_by(models.ConsolidatedSplit.account_name).all()
 
     amt_map = {name: float(total or 0.0) for name, total, _ in rows}
+    cnt_map = {name: int(cnt or 0) for name, _, cnt in rows}
     all_accs = db.query(models.ConsolidatedAccount).filter(models.ConsolidatedAccount.is_active == True).all()
 
     roots = build_generic_statement_tree(all_accs, amt_map)
@@ -565,19 +561,23 @@ def get_accounts_tree_data(db: Session) -> List[Dict[str, Any]]:
 
     # Helper to convert to AccountTreeNode format expected by frontend tree
     def format_tree_node(n: Dict[str, Any]) -> Dict[str, Any]:
+        children_fmt = [format_tree_node(c) for c in n['children']]
+        direct_cnt = cnt_map.get(n['full_name'], 0)
+        total_cnt = direct_cnt + sum(c['tx_count'] for c in children_fmt)
         return {
             'name': n['name'],
             'full_name': n['full_name'],
             'type': n['root_type'],
             'gujarati_name': n['gujarati_name'],
             'balance': n['balance'],
-            'tx_count': 0,
+            'tx_count': total_cnt,
             'has_children': n['has_children'],
-            'children': [format_tree_node(c) for c in n['children']]
+            'children': children_fmt
         }
 
     formatted = [format_tree_node(r) for r in roots]
     formatted.sort(key=lambda r: (order_map.get(r['name'].upper(), 99), r['name'].upper()))
+    consolidated_cache.set("accounts_tree", formatted)
     return formatted
 
 
@@ -588,7 +588,12 @@ def get_balance_sheet_data(db: Session, as_of_date_str: Optional[str] = None) ->
     Uses models.ConsolidatedAccount to dynamically assemble any number of Asset,
     Liability, and Equity accounts with zero hardcoded names.
     """
-    sync_consolidated_accounts(db)
+    cache_key = f"balance_sheet:{as_of_date_str or 'default'}"
+    cached = consolidated_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    ensure_accounts_synced(db)
 
     if as_of_date_str:
         try:
@@ -639,7 +644,7 @@ def get_balance_sheet_data(db: Session, as_of_date_str: Optional[str] = None) ->
 
     cap_acc = total_explicit_equity
 
-    return {
+    result = {
         "as_of_date": as_of.strftime("%Y-%m-%d"),
         "as_of_date_formatted": as_of.strftime("%d-%m-%Y"),
         "assets": {
@@ -669,6 +674,8 @@ def get_balance_sheet_data(db: Session, as_of_date_str: Optional[str] = None) ->
         },
         "total_liability_and_equity": total_liab_and_equity
     }
+    consolidated_cache.set(cache_key, result)
+    return result
 
 
 def get_income_statement_data(
@@ -681,7 +688,12 @@ def get_income_statement_data(
     Net Income = Total Income - Total Expense
     Uses generic recursive trees to render any depth of income or expense categories dynamically.
     """
-    sync_consolidated_accounts(db)
+    cache_key = f"income_stmt:{start_date_str or 'default'}:{end_date_str or 'default'}"
+    cached = consolidated_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    ensure_accounts_synced(db)
 
     if start_date_str:
         try:
@@ -731,7 +743,7 @@ def get_income_statement_data(
 
     net_income = round(total_income - total_expense, 2)
 
-    return {
+    result = {
         "start_date": start_d.strftime("%Y-%m-%d"),
         "end_date": end_d.strftime("%Y-%m-%d"),
         "start_date_formatted": start_d.strftime("%d-%m-%Y"),
@@ -753,154 +765,244 @@ def get_income_statement_data(
         },
         "net_income": net_income
     }
+    consolidated_cache.set(cache_key, result)
+    return result
 
 
-def get_account_statement_data(db: Session, account_name: str) -> Dict[str, Any]:
+def get_account_statement_data(
+    db: Session,
+    account_name: str,
+    limit: Optional[int] = None,
+    offset: int = 0,
+    search: Optional[str] = None
+) -> Dict[str, Any]:
     """
-    Returns full ledger statement for a single account:
-    Accurately tracks all debit and credit splits according to account type (Asset, Liability, Equity, Income, Expense).
-    Guarantees that net_balance EXACTLY matches the Chart of Accounts Tree and Balance Sheet.
+    Returns ledger statement for a single account in 2 DB queries (zero N+1).
+    Caches full statement in memory and supports optional search + pagination slicing.
     """
-    prefix = f"{account_name}:"
+    base_cache_key = f"stmt_full:{account_name}"
+    full_data = consolidated_cache.get(base_cache_key)
 
-    # 1. Retrieve account metadata
-    acc = db.query(models.ConsolidatedAccount).filter(models.ConsolidatedAccount.full_name == account_name).first()
-    acc_type = acc.root_type if acc else infer_root_type(account_name)
-    guj = acc.gujarati_name if acc else DEFAULT_GUJARATI_MAP.get(account_name.upper())
+    if full_data is None:
+        prefix = f"{account_name}:"
 
-    # 2. Query all matching splits
-    # If account_name is a parent (like ASSETS), ensure we only include sub-accounts belonging to the same root_type category
-    if acc_type in ('ASSET', 'CASH', 'BANK'):
-        allowed_types = ('ASSET', 'CASH', 'BANK')
-    else:
-        allowed_types = (acc_type,)
+        # 1. Load all account metadata once into memory (1 query)
+        all_accs = db.query(models.ConsolidatedAccount).all()
+        acc_map = {a.full_name: a for a in all_accs}
 
-    splits = db.query(models.ConsolidatedSplit).join(models.ConsolidatedTransaction).filter(
-        (models.ConsolidatedSplit.account_name == account_name) |
-        (models.ConsolidatedSplit.account_name.startswith(prefix))
-    ).filter(
-        models.ConsolidatedSplit.account_type.in_(allowed_types)
-    ).order_by(
-        models.ConsolidatedTransaction.date.desc(),
-        models.ConsolidatedTransaction.id.desc(),
-        models.ConsolidatedSplit.id.asc()
-    ).all()
+        acc = acc_map.get(account_name)
+        acc_type = acc.root_type if acc else infer_root_type(account_name)
+        guj = acc.gujarati_name if acc else DEFAULT_GUJARATI_MAP.get(account_name.upper())
 
-    # 3. Group by transaction to produce 1 line per transaction affecting this account
-    from collections import OrderedDict
-    tx_map: Dict[int, Dict[str, Any]] = OrderedDict()
-
-    for s in splits:
-        t = s.transaction
-        if t.id not in tx_map:
-            tx_map[t.id] = {
-                "transaction": t,
-                "net_split_amt": 0.0,
-                "splits": t.splits
-            }
-        tx_map[t.id]["net_split_amt"] += s.amount
-
-    total_in = 0.0
-    total_out = 0.0
-    tx_list = []
-
-    for tx_id, data in tx_map.items():
-        t = data["transaction"]
-        amt = round(data["net_split_amt"], 2)
-
-        # Assign in_val and out_val based on account type
         if acc_type in ('ASSET', 'CASH', 'BANK'):
-            # Debit (+) increases asset; Credit (-) decreases asset
-            if amt > 0:
-                in_val = amt
-                out_val = 0.0
-            else:
-                in_val = 0.0
-                out_val = abs(amt)
-        elif acc_type in ('LIABILITY', 'EQUITY', 'INCOME'):
-            # Credit (-) increases liability/equity/income; Debit (+) decreases / repays
-            if amt < 0:
-                in_val = abs(amt)
-                out_val = 0.0
-            else:
-                in_val = 0.0
-                out_val = amt
-        else: # EXPENSE
-            # Debit (+) is expense incurred; Credit (-) is reversal/refund
-            if amt > 0:
-                in_val = 0.0
-                out_val = amt
-            else:
-                in_val = abs(amt)
-                out_val = 0.0
-
-        total_in += in_val
-        total_out += out_val
-
-        # Determine transfer / contra account
-        contra_splits = [sp for sp in t.splits if sp.account_name != account_name and not sp.account_name.startswith(prefix)]
-        if len(contra_splits) == 1:
-            contra_acc = contra_splits[0].account_name
-            contra_label = get_dynamic_gujarati_label(contra_acc, contra_acc.split(':')[-1], db=db)
-        elif len(contra_splits) > 1:
-            unique_accs = list(dict.fromkeys(sp.account_name for sp in contra_splits))
-            contra_acc = ', '.join(unique_accs)
-            contra_label = f"બહુવિધ ખાતા ({len(unique_accs)})"
+            allowed_types = ('ASSET', 'CASH', 'BANK')
         else:
-            contra_acc = t.primary_account or "-"
-            contra_label = contra_acc
+            allowed_types = (acc_type,)
 
-        tx_list.append({
-            "id": t.id,
-            "date": t.date.strftime("%Y-%m-%d"),
-            "description": t.description,
-            "notes": t.notes,
-            "primary_account": t.primary_account,
-            "business_stream": t.business_stream,
-            "transfer_account": contra_acc,
-            "transfer_account_label": contra_label,
-            "inflow": round(in_val, 2),
-            "outflow": round(out_val, 2),
-            "split_amount": amt,
-            "splits": [
-                {
-                    "account_name": sp.account_name,
-                    "amount": sp.amount,
-                    "memo": sp.memo
-                }
-                for sp in data["splits"]
+        # 2. Fetch matching transactions + batch-load all splits via selectinload (2 queries total)
+        # Ordered chronologically (oldest -> newest) so running balance progresses to closing balance.
+        txs = (
+            db.query(models.ConsolidatedTransaction)
+            .options(selectinload(models.ConsolidatedTransaction.splits))
+            .filter(
+                models.ConsolidatedTransaction.splits.any(
+                    ((models.ConsolidatedSplit.account_name == account_name) |
+                     (models.ConsolidatedSplit.account_name.startswith(prefix))) &
+                    models.ConsolidatedSplit.account_type.in_(allowed_types)
+                )
+            )
+            .order_by(
+                models.ConsolidatedTransaction.date.asc(),
+                models.ConsolidatedTransaction.id.asc()
+            )
+            .all()
+        )
+
+        def label_from_mem(full_n: str) -> str:
+            a_obj = acc_map.get(full_n)
+            if a_obj and a_obj.gujarati_name:
+                return a_obj.gujarati_name
+            leaf = full_n.split(':')[-1]
+            return (
+                DEFAULT_GUJARATI_MAP.get(full_n.upper())
+                or DEFAULT_GUJARATI_MAP.get(leaf.upper())
+                or leaf
+            )
+
+        debit_normal = acc_type in ('ASSET', 'CASH', 'BANK', 'EXPENSE')
+        total_in_paise = 0
+        total_out_paise = 0
+        total_debit_paise = 0
+        total_credit_paise = 0
+        running_paise = 0
+        unbalanced_tx_ids: List[int] = []
+        tx_list = []
+
+        for t in txs:
+            # Integer paise math avoids IEEE-754 floating-point drift
+            amt_paise = sum(
+                int(round((sp.amount or 0.0) * 100))
+                for sp in t.splits
+                if (sp.account_name == account_name or sp.account_name.startswith(prefix))
+                and sp.account_type in allowed_types
+            )
+            amt = amt_paise / 100.0
+
+            # Double-entry invariant: all splits in a transaction must sum to 0 paise
+            tx_split_sum_paise = sum(int(round((sp.amount or 0.0) * 100)) for sp in t.splits)
+            tx_ok = tx_split_sum_paise == 0
+            if not tx_ok:
+                unbalanced_tx_ids.append(t.id)
+
+            debit_paise = amt_paise if amt_paise > 0 else 0
+            credit_paise = abs(amt_paise) if amt_paise < 0 else 0
+            total_debit_paise += debit_paise
+            total_credit_paise += credit_paise
+
+            if debit_normal:
+                running_paise += debit_paise - credit_paise
+                row_side = 'Dr' if running_paise >= 0 else 'Cr'
+            else:
+                running_paise += credit_paise - debit_paise
+                row_side = 'Cr' if running_paise >= 0 else 'Dr'
+
+            if acc_type in ('ASSET', 'CASH', 'BANK'):
+                in_p = debit_paise
+                out_p = credit_paise
+            elif acc_type in ('LIABILITY', 'EQUITY', 'INCOME'):
+                in_p = credit_paise
+                out_p = debit_paise
+            else:  # EXPENSE
+                in_p = credit_paise
+                out_p = debit_paise
+
+            total_in_paise += in_p
+            total_out_paise += out_p
+
+            contra_splits = [
+                sp for sp in t.splits
+                if sp.account_name != account_name and not sp.account_name.startswith(prefix)
             ]
-        })
+            if len(contra_splits) == 1:
+                contra_acc = contra_splits[0].account_name
+                contra_label = label_from_mem(contra_acc)
+            elif len(contra_splits) > 1:
+                unique_accs = list(dict.fromkeys(sp.account_name for sp in contra_splits))
+                contra_acc = ', '.join(unique_accs)
+                contra_label = f"બહુવિધ ખાતા ({len(unique_accs)})"
+            else:
+                contra_acc = t.primary_account or "-"
+                contra_label = contra_acc
 
-    total_in = round(total_in, 2)
-    total_out = round(total_out, 2)
+            tx_list.append({
+                "id": t.id,
+                "date": t.date.strftime("%Y-%m-%d"),
+                "description": t.description,
+                "notes": t.notes,
+                "primary_account": t.primary_account,
+                "business_stream": t.business_stream,
+                "transfer_account": contra_acc,
+                "transfer_account_label": contra_label,
+                "debit": debit_paise / 100.0,
+                "credit": credit_paise / 100.0,
+                "running_balance": abs(running_paise) / 100.0,
+                "running_signed": running_paise / 100.0,
+                "balance_side": row_side,
+                "tx_reconciled": tx_ok,
+                "inflow": in_p / 100.0,
+                "outflow": out_p / 100.0,
+                "split_amount": amt,
+                "splits": [
+                    {
+                        "account_name": sp.account_name,
+                        "amount": sp.amount,
+                        "memo": sp.memo
+                    }
+                    for sp in t.splits
+                ]
+            })
 
-    if acc_type == 'EXPENSE':
-        net_bal = round(total_out - total_in, 2)
+        closing_paise = (total_debit_paise - total_credit_paise) if debit_normal else (total_credit_paise - total_debit_paise)
+        closing_side = ('Dr' if closing_paise >= 0 else 'Cr') if debit_normal else ('Cr' if closing_paise >= 0 else 'Dr')
+        net_bal_paise = (total_out_paise - total_in_paise) if acc_type == 'EXPENSE' else (total_in_paise - total_out_paise)
+        all_reconciled = (len(unbalanced_tx_ids) == 0) and (closing_paise == running_paise)
+
+        full_data = {
+            "account_name": account_name,
+            "root_type": acc_type,
+            "gujarati_name": guj,
+            "opening_balance": 0.0,
+            "total_debit": total_debit_paise / 100.0,
+            "total_credit": total_credit_paise / 100.0,
+            "closing_balance": abs(closing_paise) / 100.0,
+            "closing_signed": closing_paise / 100.0,
+            "closing_side": closing_side,
+            "reconciled": all_reconciled,
+            "unbalanced_count": len(unbalanced_tx_ids),
+            "total_inflow": total_in_paise / 100.0,
+            "total_outflow": total_out_paise / 100.0,
+            "net_balance": net_bal_paise / 100.0,
+            "transaction_count": len(tx_list),
+            "transactions": tx_list
+        }
+        consolidated_cache.set(base_cache_key, full_data)
+
+    # Apply optional search + pagination without mutating cached full_data
+    txs_out = full_data["transactions"]
+    if search and search.strip():
+        q = search.strip().lower()
+        txs_out = [
+            tx for tx in txs_out
+            if q in (tx["description"] or "").lower()
+            or q in (tx["notes"] or "").lower()
+            or q in (tx["date"] or "").lower()
+            or q in (tx["transfer_account"] or "").lower()
+            or q in (tx["transfer_account_label"] or "").lower()
+        ]
+
+    total_matching = len(txs_out)
+    if limit is not None and limit > 0:
+        sliced = txs_out[offset: offset + limit]
+        has_more = (offset + limit) < total_matching
     else:
-        net_bal = round(total_in - total_out, 2)
+        sliced = txs_out
+        has_more = False
 
     return {
-        "account_name": account_name,
-        "root_type": acc_type,
-        "gujarati_name": guj,
-        "total_inflow": total_in,
-        "total_outflow": total_out,
-        "net_balance": net_bal,
-        "transaction_count": len(tx_list),
-        "transactions": tx_list
+        "account_name": full_data["account_name"],
+        "root_type": full_data["root_type"],
+        "gujarati_name": full_data["gujarati_name"],
+        "opening_balance": full_data["opening_balance"],
+        "total_debit": full_data["total_debit"],
+        "total_credit": full_data["total_credit"],
+        "closing_balance": full_data["closing_balance"],
+        "closing_signed": full_data["closing_signed"],
+        "closing_side": full_data["closing_side"],
+        "reconciled": full_data["reconciled"],
+        "unbalanced_count": full_data["unbalanced_count"],
+        "total_inflow": full_data["total_inflow"],
+        "total_outflow": full_data["total_outflow"],
+        "net_balance": full_data["net_balance"],
+        "transaction_count": full_data["transaction_count"],
+        "total_matching": total_matching,
+        "has_more": has_more,
+        "transactions": sliced
     }
 
 
 def get_all_registered_accounts(db: Session) -> List[Dict[str, Any]]:
-    sync_consolidated_accounts(db)
+    cached = consolidated_cache.get("registered_accounts")
+    if cached is not None:
+        return cached
+
+    ensure_accounts_synced(db)
     accs = db.query(models.ConsolidatedAccount).order_by(
         models.ConsolidatedAccount.root_type,
         models.ConsolidatedAccount.display_order,
         models.ConsolidatedAccount.full_name
     ).all()
 
-    return [
+    res = [
         {
             "id": a.id,
             "full_name": a.full_name,
@@ -914,6 +1016,8 @@ def get_all_registered_accounts(db: Session) -> List[Dict[str, Any]]:
         }
         for a in accs
     ]
+    consolidated_cache.set("registered_accounts", res)
+    return res
 
 
 def update_account_metadata(
@@ -939,6 +1043,7 @@ def update_account_metadata(
 
     db.commit()
     db.refresh(acc)
+    invalidate_consolidated_cache()
 
     return {
         "id": acc.id,
