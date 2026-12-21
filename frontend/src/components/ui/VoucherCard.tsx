@@ -1,4 +1,4 @@
-import { CheckCircle2, Clock, Edit3, Trash2 } from 'lucide-react';
+import { Edit3, Trash2 } from 'lucide-react';
 import { formatDisplayDate } from '../../lib/format';
 import { formatPaiseINR, toPaise } from '../../lib/money';
 import { Badge } from './Badge';
@@ -6,21 +6,20 @@ import { DropdownMenu, type DropdownItem } from './DropdownMenu';
 
 export interface VoucherCardProps {
   date: string;
-  voucherNo: string;
-  particulars: string;
   sales: number;
   purchase: number;
   expense: number;
+  production?: number;
+  profitPerProduction?: number | null;
   netProfit: number;
   marginPct: number;
-  status: string;
-  paymentMode?: string;
+  extraFields?: { key: string; value: string }[];
   salesLabel: string;
   purchaseLabel: string;
   expenseLabel: string;
+  productionLabel: string;
+  profitPerProductionLabel: string;
   netLabel: string;
-  verifiedLabel: string;
-  pendingLabel: string;
   canManage?: boolean;
   onEdit?: () => void;
   onDelete?: () => void;
@@ -29,23 +28,24 @@ export interface VoucherCardProps {
   deleteLabel?: string;
 }
 
+const qtyFormatter = new Intl.NumberFormat('en-IN', { maximumFractionDigits: 2 });
+
 export function VoucherCard({
   date,
-  voucherNo,
-  particulars,
   sales,
   purchase,
   expense,
+  production = 0,
+  profitPerProduction = null,
   netProfit,
   marginPct,
-  status,
-  paymentMode,
+  extraFields = [],
   salesLabel,
   purchaseLabel,
   expenseLabel,
+  productionLabel,
+  profitPerProductionLabel,
   netLabel,
-  verifiedLabel,
-  pendingLabel,
   canManage,
   onEdit,
   onDelete,
@@ -53,7 +53,6 @@ export function VoucherCard({
   editLabel = 'Edit',
   deleteLabel = 'Delete',
 }: VoucherCardProps) {
-  const isVerified = status === 'ચૂકવેલ' || status.toLowerCase() === 'verified';
   const menuItems: DropdownItem[] = [];
   if (onEdit) {
     menuItems.push({
@@ -77,34 +76,16 @@ export function VoucherCard({
       onClick={onClick}
       style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}
     >
-      {/* Top Row: Date + VCH + Verified + Menu */}
+      {/* Top Row: Date + Actions Menu */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <span style={{ fontWeight: 700, fontSize: '0.875rem', color: 'var(--text-primary)' }}>
-            {formatDisplayDate(date)}
-          </span>
-          <Badge tone="neutral">{voucherNo}</Badge>
-        </div>
+        <span style={{ fontWeight: 700, fontSize: '0.92rem', color: 'var(--text-primary)' }}>
+          {formatDisplayDate(date)}
+        </span>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-          <Badge tone={isVerified ? 'income' : 'liability'}>
-            {isVerified ? <CheckCircle2 size={12} /> : <Clock size={12} />}
-            {isVerified ? verifiedLabel : pendingLabel}
-          </Badge>
-          {canManage && menuItems.length > 0 && <DropdownMenu items={menuItems} />}
-        </div>
+        {canManage && menuItems.length > 0 && <DropdownMenu items={menuItems} />}
       </div>
 
-      {/* Particulars */}
-      <div
-        className="clamp-2"
-        title={particulars || paymentMode || ''}
-        style={{ fontSize: '0.9rem', color: 'var(--text-secondary)', fontWeight: 500, minHeight: 20 }}
-      >
-        {particulars || paymentMode || '–'}
-      </div>
-
-      {/* 3-Column Clean Financial Grid (No grey inner boxes) */}
+      {/* 3-Column Financial Grid */}
       <div
         style={{
           display: 'grid',
@@ -147,8 +128,65 @@ export function VoucherCard({
         </div>
       </div>
 
+      {/* 2-Column Production Metrics Row */}
+      <div
+        style={{
+          display: 'grid',
+          gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
+          gap: 10,
+          paddingBottom: extraFields.length > 0 ? 10 : 0,
+          borderBottom: extraFields.length > 0 ? '1px solid var(--border)' : 'none',
+        }}
+      >
+        <div>
+          <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>{productionLabel}</div>
+          <div className="tabular-nums" style={{ fontWeight: 700, fontSize: '0.9rem', color: 'var(--text-primary)' }}>
+            {production > 0 ? qtyFormatter.format(production) : '–'}
+          </div>
+        </div>
+        <div>
+          <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>{profitPerProductionLabel}</div>
+          <div
+            className="tabular-nums"
+            style={{
+              fontWeight: 700,
+              fontSize: '0.9rem',
+              color:
+                profitPerProduction === null
+                  ? 'var(--text-muted)'
+                  : profitPerProduction >= 0
+                  ? 'var(--income)'
+                  : 'var(--expense)',
+            }}
+          >
+            {profitPerProduction !== null
+              ? formatPaiseINR(toPaise(profitPerProduction), { showSign: true })
+              : '–'}
+          </div>
+        </div>
+      </div>
+
+      {/* Custom / Extra Fields Chips */}
+      {extraFields.length > 0 && (
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+          {extraFields.map((f) => (
+            <Badge key={f.key} tone="neutral">
+              <span style={{ opacity: 0.72 }}>{f.key}:</span>&nbsp;<strong>{f.value}</strong>
+            </Badge>
+          ))}
+        </div>
+      )}
+
       {/* Footer: Net Profit + Margin */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+      <div
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          paddingTop: 10,
+          borderTop: '1px solid var(--border)',
+        }}
+      >
         <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)', fontWeight: 600 }}>{netLabel}</span>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <Badge tone={netProfit >= 0 ? 'income' : 'expense'}>

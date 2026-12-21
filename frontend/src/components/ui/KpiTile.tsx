@@ -49,6 +49,7 @@ export interface KpiTileProps {
   subtext?: string;
   sparkline?: number[];
   valueColor?: string;
+  displayOverride?: string;
   onClick?: () => void;
 }
 
@@ -63,37 +64,45 @@ export function KpiTile({
   subtext,
   sparkline,
   valueColor,
+  displayOverride,
   onClick,
 }: KpiTileProps) {
   const animated = useCountUp(value);
   const { compact: compactText } = formatCompactINR(animated, { showSign });
-  const display = !isCurrency
-    ? Math.round(animated).toLocaleString('en-IN')
+  const display = displayOverride !== undefined
+    ? displayOverride
+    : !isCurrency
+    ? new Intl.NumberFormat('en-IN', { maximumFractionDigits: 2 }).format(animated)
     : compact
-    ? compactText
-    : formatINR(animated, { showSign });
+      ? compactText
+      : formatINR(animated, { showSign });
 
-  const exactTooltip = isCurrency ? formatINR(value, { showSign, hideDecimals: false }) : String(value);
+  const exactTooltip =
+    displayOverride !== undefined
+      ? displayOverride
+      : isCurrency
+      ? formatINR(value, { showSign, hideDecimals: false })
+      : new Intl.NumberFormat('en-IN', { maximumFractionDigits: 2 }).format(value);
 
   const badgeClass =
     deltaTone === 'income'
       ? 'mh-badge-income'
       : deltaTone === 'expense'
-      ? 'mh-badge-expense'
-      : deltaTone === 'asset'
-      ? 'mh-badge-asset'
-      : deltaTone === 'liability'
-      ? 'mh-badge-liability'
-      : 'mh-badge-neutral';
+        ? 'mh-badge-expense'
+        : deltaTone === 'asset'
+          ? 'mh-badge-asset'
+          : deltaTone === 'liability'
+            ? 'mh-badge-liability'
+            : 'mh-badge-neutral';
 
   const sparkColor =
     deltaTone === 'expense'
       ? 'var(--expense)'
       : deltaTone === 'asset'
-      ? 'var(--asset)'
-      : deltaTone === 'liability'
-      ? 'var(--liability)'
-      : 'var(--income)';
+        ? 'var(--asset)'
+        : deltaTone === 'liability'
+          ? 'var(--liability)'
+          : 'var(--income)';
 
   return (
     <div

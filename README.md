@@ -22,7 +22,7 @@ All design tokens live in [frontend/src/styles/tokens.css](frontend/src/styles/t
 ### Reusable Component Library
 See [frontend/OVERLAYS_README.md](frontend/OVERLAYS_README.md) for the portal overlay stack and z-index architecture.
 - **Primitives:** `Button`, `IconButton`, `Input`, `Select`, `DatePicker`, `DateRange`, `SearchableCombobox`, `AmountInput`, `Badge`, `Avatar`, `Skeleton`, `EmptyState`, `InlineBanner`, `Tooltip`
-- **Finance & Data:** `KpiTile`, `DataTable` (sorting, column visibility, density toggle, CSV export, `@tanstack/react-virtual` virtualization), `VoucherCard`, `AccountTreeRow`, `Charts` (`Sparkline`, `DonutChart`, `BarComparisonChart`, `WaterfallChart`)
+- **Finance & Data:** `KpiTile`, `DataTable` (sorting, column visibility, density toggle, CSV export, `@tanstack/react-virtual` virtualization), `VoucherCard`, `AccountTreeRow`, `Charts` (`Sparkline`, `BarComparisonChart`, `WaterfallChart`)
 - **Overlays & Navigation:** `Drawer` (desktop side drawer / mobile bottom sheet), `ConfirmDialog` (supports typed confirmation words), `DropdownMenu`, `Popover`, `LoadingOverlay`, `CommandPalette` (`⌘K` / `Ctrl+K`), `AppShell` (`Sidebar`, `TopBar`, `BottomNav`)
 
 ### Internationalization (`i18n`)

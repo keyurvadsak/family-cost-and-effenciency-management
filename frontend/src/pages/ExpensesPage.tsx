@@ -5,12 +5,12 @@ import {
   Trash2,
   Search,
   Printer,
-  CheckCircle2,
   LayoutGrid,
   Table as TableIcon,
   User as UserIcon,
   ChevronRight,
   RefreshCw,
+  BookOpen,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
@@ -18,11 +18,17 @@ import { useLanguage } from '../context/LanguageContext';
 import { useIsMobile } from '../hooks/useMediaQuery';
 import {
   useFamilyMembersQuery,
-  useFamilyExpensesQuery,
+  useFamilyExpenseFeedQuery,
+  useBhegaExpenseFeedQuery,
+  useNotificationsQuery,
   useCreateExpenseMutation,
   useDeleteExpenseMutation,
   prefetchMemberExpenses,
+  prefetchBhegaExpenses,
+  useFinancialYearsQuery,
 } from '../hooks/useLedgerQueries';
+import { isDateWithinBounds } from '../lib/dateFilters';
+import { PeriodFilterControl, usePeriodFilterState } from '../components/ui/PeriodFilterControl';
 import {
   exportToCSV,
   formatDisplayDate,
@@ -31,12 +37,13 @@ import {
   formatRelativeTime,
   toPaise,
 } from '../lib/format';
+import { isSnapshotDirty } from '../lib/dirtyState';
+import { getIstTodayIso } from '../lib/dateInput';
 import { Button, IconButton } from '../components/ui/Button';
 import {
   AmountInput,
   DatePickerWithPresets,
   Input,
-  SearchableCombobox,
   Select,
 } from '../components/ui/FormControls';
 import { Badge } from '../components/ui/Badge';
@@ -47,34 +54,55 @@ import { DataTable, type ColumnDef } from '../components/ui/DataTable';
 import { Drawer } from '../components/ui/Drawer';
 import { ConfirmDialog } from '../components/ui/ConfirmDialog';
 import { DropdownMenu } from '../components/ui/DropdownMenu';
+import { InlineBanner } from '../components/ui/Banner';
 import { PageSkeleton } from '../components/ui/Skeleton';
-import { DonutChart } from '../components/ui/Charts';
 import { BrandLogo } from '../components/ui/BrandLogo';
 import EmptyState from '../components/ui/EmptyState';
-import { formatApiError } from '../api';
-import type { FamilyExpense } from '../api';
-import { isSnapshotDirty } from '../lib/dirtyState';
-import { getIstTodayIso } from '../lib/dateInput';
+import { formatApiError, notificationApi } from '../api';
+import { queryClient, queryKeys } from '../lib/queryClient';
 
-const CATEGORIES = [
-  'કરિયાણું',
-  'બિલ (લાઈટ/ફોન)',
-  'શિક્ષણ',
-  'તબીબી / દવાઓ',
-  'રોકાણ',
-  'મનોરંજન / જમવું',
-  'અન્ય ખર્ચ',
-];
+export interface UnifiedExpenseRow {
+  rowKey: string;
+  source: 'manual' | 'cashbook';
+  id: number;
+  date: string;
+  description: string;
+  amount: number;
+  addedBy?: number | null;
+  // Cashbook match provenance
+  matchedKeyword?: string;
+  accountName?: string;
+  accountGujaratiName?: string;
+  contraAccount?: string;
+}
 
-const CATEGORY_COLORS: Record<string, string> = {
-  'કરિયાણું': '#B8893A',
-  'બિલ (લાઈટ/ફોન)': '#2563EB',
-  'શિક્ષણ': '#6D4BC4',
-  'તબીબી / દવાઓ': '#0F8A5F',
-  'રોકાણ': '#D97706',
-  'મનોરંજન / જમવું': '#D1433F',
-  'અન્ય ખર્ચ': '#64748B',
-};
+function HighlightKeyword({ text, keyword }: { text: string; keyword?: string }) {
+  if (!keyword || !text) return <>{text}</>;
+  const escaped = keyword.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const parts = text.split(new RegExp(`(${escaped})`, 'gi'));
+  return (
+    <>
+      {parts.map((p, idx) =>
+        p.toLowerCase() === keyword.toLowerCase() ? (
+          <mark
+            key={idx}
+            style={{
+              background: 'var(--gold-tint)',
+              color: 'var(--text-primary)',
+              borderRadius: 4,
+              padding: '0 3px',
+              fontWeight: 700,
+            }}
+          >
+            {p}
+          </mark>
+        ) : (
+          <React.Fragment key={idx}>{p}</React.Fragment>
+        )
+      )}
+    </>
+  );
+}
 
 export default function ExpensesPage() {
   const { user, isAdmin } = useAuth();
@@ -87,20 +115,41 @@ export default function ExpensesPage() {
   const members = membersQ.data || [];
 
   const memberParam = searchParams.get('member');
-  const selectedMember = memberParam
-    ? members.find((m) => m.id === parseInt(memberParam, 10)) || null
-    : null;
+  const addParam = searchParams.get('add');
+  const isBhegaMode = memberParam === 'bhega';
+  const selectedMember =
+    !isBhegaMode && memberParam
+      ? members.find((m) => m.id === parseInt(memberParam, 10)) || null
+      : null;
 
-  const expensesQ = useFamilyExpensesQuery(selectedMember?.id ?? null);
-  const expenses = expensesQ.data || [];
+  const feedQ = useFamilyExpenseFeedQuery(selectedMember?.id ?? null);
+  const bhegaFeedQ = useBhegaExpenseFeedQuery(isBhegaMode);
+  const activeFeedQ = isBhegaMode ? bhegaFeedQ : feedQ;
+  const notificationsQ = useNotificationsQuery(Boolean(user));
+  const fyQ = useFinancialYearsQuery();
+  const feed = activeFeedQ.data;
+  const manualExpenses = feed?.manual_expenses || [];
+  const cashbookExpenses = feed?.cashbook_expenses || [];
+  const activeKeywords = isBhegaMode ? [] : feed?.mention_keywords || selectedMember?.mention_keywords || [];
+  const ledgerName = isBhegaMode ? t('bhegaKharchName') : selectedMember?.name || '';
 
   const createMut = useCreateExpenseMutation(selectedMember?.id || 0);
   const deleteMut = useDeleteExpenseMutation(selectedMember?.id || 0);
 
   // Filters & view state
   const [searchQuery, setSearchQuery] = useState('');
-  const [periodFilter, setPeriodFilter] = useState<'all' | 'this_month' | 'last_month' | 'this_year'>('all');
-  const [selectedCategoryFilter, setSelectedCategoryFilter] = useState<string>('all');
+  const {
+    selection: periodFilter,
+    setSelection: setPeriodFilter,
+    customStart: filterStartDate,
+    setCustomStart: setFilterStartDate,
+    customEnd: filterEndDate,
+    setCustomEnd: setFilterEndDate,
+    latestFourFys,
+    bounds: activeBounds,
+  } = usePeriodFilterState(fyQ.data);
+  const [sourceFilter, setSourceFilter] = useState<'all' | 'cashbook' | 'manual'>('all');
+  const [accountFilter, setAccountFilter] = useState<string>('all');
   const [viewMode, setViewMode] = useState<'cards' | 'table'>(() =>
     typeof window !== 'undefined' && window.innerWidth < 768 ? 'cards' : 'table'
   );
@@ -113,12 +162,10 @@ export default function ExpensesPage() {
   const [showExpenseDrawer, setShowExpenseDrawer] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
   const [amount, setAmount] = useState('');
-  const [category, setCategory] = useState(CATEGORIES[0]);
   const [description, setDescription] = useState('');
   const [expenseDate, setExpenseDate] = useState(() => getIstTodayIso());
   const [initialExpenseSnap, setInitialExpenseSnap] = useState<{
     date: string;
-    category: string;
     amount: string;
     description: string;
   } | null>(null);
@@ -129,125 +176,141 @@ export default function ExpensesPage() {
     () =>
       isSnapshotDirty(
         initialExpenseSnap,
-        { date: expenseDate, category, amount, description },
+        { date: expenseDate, amount, description },
         { numericKeys: ['amount'] }
       ),
-    [initialExpenseSnap, expenseDate, category, amount, description]
+    [initialExpenseSnap, expenseDate, amount, description]
   );
 
-  const selectMember = (id: number) => setSearchParams({ member: id.toString() });
+  const selectMember = (id: number) => {
+    setAccountFilter('all');
+    setSearchParams({ member: id.toString() });
+  };
+  const selectBhega = () => {
+    setAccountFilter('all');
+    setSearchParams({ member: 'bhega' });
+  };
 
   const canAddExpense =
-    isAdmin || (selectedMember?.allowed_user_ids || []).includes(user?.id as number);
+    !isBhegaMode && (isAdmin || (selectedMember?.allowed_user_ids || []).includes(user?.id as number));
 
-  const availableCategories = useMemo(() => {
-    const seen = new Set<string>(CATEGORIES);
-    const list = [...CATEGORIES];
-    expenses.forEach((e) => {
-      if (e.category && !seen.has(e.category)) {
-        seen.add(e.category);
-        list.push(e.category);
-      }
-    });
-    return list;
-  }, [expenses]);
-
-  const filteredExpenses = useMemo(() => {
-    const now = new Date();
-    const curYear = now.getFullYear();
-    const curMonth = now.getMonth() + 1;
-    const prevMonth = curMonth === 1 ? 12 : curMonth - 1;
-    const prevYear = curMonth === 1 ? curYear - 1 : curYear;
-    let res = [...expenses];
-
-    const parseYMD = (raw: string) => {
-      const clean = (raw || '').split('T')[0];
-      const parts = clean.split('-').map(Number);
-      return { y: parts[0] || 0, m: parts[1] || 0 };
-    };
-
-    if (periodFilter === 'this_month') {
-      res = res.filter((e) => {
-        const { y, m } = parseYMD(e.date);
-        return m === curMonth && y === curYear;
-      });
-    } else if (periodFilter === 'last_month') {
-      res = res.filter((e) => {
-        const { y, m } = parseYMD(e.date);
-        return m === prevMonth && y === prevYear;
-      });
-    } else if (periodFilter === 'this_year') {
-      res = res.filter((e) => parseYMD(e.date).y === curYear);
-    }
-
-    if (selectedCategoryFilter !== 'all') {
-      res = res.filter((e) => e.category === selectedCategoryFilter);
-    }
-
-    if (searchQuery.trim()) {
-      const q = searchQuery.toLowerCase().trim();
-      res = res.filter(
-        (e) =>
-          e.category.toLowerCase().includes(q) ||
-          (e.description && e.description.toLowerCase().includes(q)) ||
-          e.amount.toString().includes(q) ||
-          e.date.includes(q)
-      );
-    }
-
-    return res;
-  }, [expenses, periodFilter, selectedCategoryFilter, searchQuery]);
-
-  const totalSpentPaise = useMemo(
-    () => filteredExpenses.reduce((s, e) => s + toPaise(e.amount), 0),
-    [filteredExpenses]
-  );
-  const avgExpensePaise =
-    filteredExpenses.length > 0 ? Math.round(totalSpentPaise / filteredExpenses.length) : 0;
-  const maxExpensePaise =
-    filteredExpenses.length > 0 ? Math.max(...filteredExpenses.map((e) => toPaise(e.amount))) : 0;
-  const totalSpent = fromPaise(totalSpentPaise);
-  const avgExpense = fromPaise(avgExpensePaise);
-  const maxExpense = fromPaise(maxExpensePaise);
-
-  const categoryBreakdown = useMemo(() => {
-    const map: Record<string, { totalPaise: number; count: number }> = {};
-    filteredExpenses.forEach((exp) => {
-      if (!map[exp.category]) map[exp.category] = { totalPaise: 0, count: 0 };
-      map[exp.category].totalPaise += toPaise(exp.amount);
-      map[exp.category].count += 1;
-    });
-    return Object.entries(map)
-      .map(([name, data]) => {
-        const total = fromPaise(data.totalPaise);
-        return {
-          name,
-          total,
-          totalPaise: data.totalPaise,
-          count: data.count,
-          percent: totalSpentPaise > 0 ? (data.totalPaise / totalSpentPaise) * 100 : 0,
-          avg: data.count > 0 ? fromPaise(Math.round(data.totalPaise / data.count)) : 0,
-          color: CATEGORY_COLORS[name] || '#64748B',
-        };
-      })
-      .sort((a, b) => b.totalPaise - a.totalPaise);
-  }, [filteredExpenses, totalSpentPaise]);
+  // Unread reminder banner if admin mentioned this user for this member
+  const memberReminder = useMemo(() => {
+    if (!selectedMember) return null;
+    return (notificationsQ.data || []).find(
+      (n) => !n.is_read && n.kind === 'add_expense_reminder' && n.family_member_id === selectedMember.id
+    ) || null;
+  }, [notificationsQ.data, selectedMember]);
 
   const openNewExpenseDrawer = () => {
     const today = getIstTodayIso();
     setAmount('');
-    setCategory(CATEGORIES[0]);
     setDescription('');
     setExpenseDate(today);
     setInitialExpenseSnap({
       date: today,
-      category: CATEGORIES[0],
       amount: '',
       description: '',
     });
     setExpenseError(null);
     setShowExpenseDrawer(true);
   };
+
+  // Auto-open Add drawer if user navigated via reminder notification (?add=1)
+  useEffect(() => {
+    if (addParam === '1' && selectedMember && canAddExpense) {
+      openNewExpenseDrawer();
+      setSearchParams({ member: selectedMember.id.toString() }, { replace: true });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [addParam, selectedMember?.id, canAddExpense]);
+
+  // Unified rows: Cashbook Auto-Matched + Manual Entries
+  const unifiedRows = useMemo<UnifiedExpenseRow[]>(() => {
+    const rows: UnifiedExpenseRow[] = [];
+    manualExpenses.forEach((e) => {
+      rows.push({
+        rowKey: `m-${e.id}`,
+        source: 'manual',
+        id: e.id,
+        date: e.date,
+        description: e.description || e.category || '',
+        amount: e.amount,
+        addedBy: e.added_by,
+      });
+    });
+    cashbookExpenses.forEach((c) => {
+      rows.push({
+        rowKey: `c-${c.tx_id}`,
+        source: 'cashbook',
+        id: c.tx_id,
+        date: c.date,
+        description: c.description,
+        amount: c.amount,
+        matchedKeyword: c.matched_keyword,
+        accountName: c.account_name,
+        accountGujaratiName: c.account_gujarati_name,
+        contraAccount: c.contra_account,
+      });
+    });
+    return rows.sort((a, b) => b.date.localeCompare(a.date) || b.id - a.id);
+  }, [manualExpenses, cashbookExpenses]);
+
+  const filteredRows = useMemo(() => {
+    let res = [...unifiedRows];
+    if (activeBounds) {
+      res = res.filter((e) => isDateWithinBounds(e.date, activeBounds));
+    }
+
+    if (!isBhegaMode && sourceFilter !== 'all') {
+      res = res.filter((e) => e.source === sourceFilter);
+    }
+
+    if (accountFilter !== 'all') {
+      res = res.filter((e) => e.source === 'cashbook' && e.accountName === accountFilter);
+    }
+
+    if (searchQuery.trim()) {
+      const q = searchQuery.toLowerCase().trim();
+      res = res.filter(
+        (e) =>
+          e.description.toLowerCase().includes(q) ||
+          (e.accountName || '').toLowerCase().includes(q) ||
+          (e.accountGujaratiName || '').toLowerCase().includes(q) ||
+          (e.matchedKeyword || '').toLowerCase().includes(q) ||
+          e.amount.toString().includes(q) ||
+          e.date.includes(q)
+      );
+    }
+
+    return res;
+  }, [unifiedRows, activeBounds, sourceFilter, isBhegaMode, accountFilter, searchQuery]);
+
+  const availableCashbookAccounts = useMemo(() => {
+    const map = new Map<string, string>();
+    cashbookExpenses.forEach((c) => {
+      if (c.account_name && !map.has(c.account_name)) {
+        map.set(c.account_name, c.account_gujarati_name || c.account_name);
+      }
+    });
+    return Array.from(map.entries())
+      .map(([fullName, label]) => ({ fullName, label }))
+      .sort((a, b) => a.label.localeCompare(b.label));
+  }, [cashbookExpenses]);
+
+  const totalSpentPaise = useMemo(
+    () => filteredRows.reduce((s, e) => s + toPaise(e.amount), 0),
+    [filteredRows]
+  );
+  const avgExpensePaise =
+    filteredRows.length > 0 ? Math.round(totalSpentPaise / filteredRows.length) : 0;
+  const maxExpensePaise =
+    filteredRows.length > 0 ? Math.max(...filteredRows.map((e) => toPaise(e.amount))) : 0;
+  const totalSpent = fromPaise(totalSpentPaise);
+  const avgExpense = fromPaise(avgExpensePaise);
+  const maxExpense = fromPaise(maxExpensePaise);
+
+  const cashbookMatchCount = filteredRows.filter((r) => r.source === 'cashbook').length;
 
   const requestCloseExpenseDrawer = () => {
     if (isExpenseDirty && !createMut.isPending) {
@@ -264,10 +327,6 @@ export default function ExpensesPage() {
       setExpenseError(t('requiredField'));
       return;
     }
-    if (!category.trim()) {
-      setExpenseError(t('requiredField'));
-      return;
-    }
     if (amtPaise <= 0) {
       setExpenseError(t('amountInvalid'));
       return;
@@ -278,18 +337,23 @@ export default function ExpensesPage() {
       await createMut.mutateAsync({
         family_member_id: selectedMember.id,
         amount: fromPaise(amtPaise),
-        category: category.trim(),
+        category: 'ઘરખર્ચ',
         description: description.trim() || undefined,
         date: expenseDate,
       });
       const savedAmt = formatPaiseINR(amtPaise);
-      const savedCat = category.trim();
+      if (memberReminder) {
+        void notificationApi.markRead(memberReminder.id).catch(() => {});
+        queryClient.setQueryData(queryKeys.notifications, (old: any) =>
+          (old || []).map((n: any) => (n.id === memberReminder.id ? { ...n, is_read: true } : n))
+        );
+      }
       setAmount('');
       setDescription('');
       setExpenseDate(getIstTodayIso());
       setInitialExpenseSnap(null);
       setShowExpenseDrawer(false);
-      showToast(`${savedCat} · ${savedAmt} ${t('savedLabel')}`);
+      showToast(`${selectedMember.name} · ${savedAmt} ${t('savedLabel')}`);
     } catch (err: any) {
       const msg = formatApiError(err, t);
       setExpenseError(msg);
@@ -304,12 +368,12 @@ export default function ExpensesPage() {
 
   const handleConfirmDelete = async () => {
     if (!confirmDeleteId || !selectedMember) return;
-    const backup = expenses.find((x) => x.id === confirmDeleteId);
+    const backup = manualExpenses.find((x) => x.id === confirmDeleteId);
     try {
       await deleteMut.mutateAsync(confirmDeleteId);
       setConfirmDeleteId(null);
       showToast(
-        language === 'gu' ? 'ખર્ચ એન્ટ્રી કાઢી નાખવામાં આવી.' : 'Expense deleted.',
+        `${backup?.description || selectedMember.name} (${formatPaiseINR(toPaise(backup?.amount || 0))}) — ${t('delete')}`,
         'success',
         backup
           ? {
@@ -318,7 +382,7 @@ export default function ExpensesPage() {
                 await createMut.mutateAsync({
                   family_member_id: selectedMember.id,
                   amount: backup.amount,
-                  category: backup.category,
+                  category: backup.category || 'ઘરખર્ચ',
                   description: backup.description || undefined,
                   date: backup.date,
                 });
@@ -327,30 +391,53 @@ export default function ExpensesPage() {
           : undefined
       );
     } catch (err: any) {
-      showToast(err.response?.data?.detail || t('errorRetry'), 'error');
+      showToast(formatApiError(err, t), 'error');
     }
   };
 
-  const columns = useMemo<ColumnDef<FamilyExpense>[]>(() => [
+  const columns = useMemo<ColumnDef<UnifiedExpenseRow>[]>(() => [
     {
       key: 'date',
       header: t('colDate'),
       sortValue: (e) => e.date,
-      render: (e) => <span style={{ fontWeight: 600, whiteSpace: 'nowrap' }}>{formatDisplayDate(e.date, language)}</span>,
+      render: (e) => (
+        <span style={{ fontWeight: 600, whiteSpace: 'nowrap' }}>
+          {formatDisplayDate(e.date, language)}
+        </span>
+      ),
       footerRender: () => <span>{t('totalsRow')}</span>,
     },
     {
-      key: 'category',
-      header: t('accountType'),
-      sortValue: (e) => e.category,
-      render: (e) => <Badge tone="gold">{e.category}</Badge>,
+      key: 'source',
+      header: t('mentionedIn'),
+      sortValue: (e) => (e.source === 'cashbook' ? e.accountGujaratiName || e.accountName || '' : 'manual'),
+      render: (e) =>
+        e.source === 'cashbook' ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              <Badge tone="asset">
+                <BookOpen size={11} /> {t('cashbookAutoBadge')}
+              </Badge>
+              {e.matchedKeyword && <Badge tone="gold">{e.matchedKeyword}</Badge>}
+            </div>
+            <span className="type-caption" style={{ fontSize: '0.74rem' }}>
+              {e.accountGujaratiName} ({e.accountName})
+            </span>
+          </div>
+        ) : (
+          <Badge tone="neutral">{t('manualEntryBadge')}</Badge>
+        ),
     },
     {
       key: 'description',
       header: t('particulars'),
       render: (e) => (
-        <span className="clamp-2" title={e.description || ''} style={{ color: 'var(--text-secondary)' }}>
-          {e.description || '–'}
+        <span className="clamp-2" title={e.description || ''} style={{ color: 'var(--text-primary)' }}>
+          {e.description ? (
+            <HighlightKeyword text={e.description} keyword={e.matchedKeyword} />
+          ) : (
+            '–'
+          )}
         </span>
       ),
     },
@@ -371,96 +458,131 @@ export default function ExpensesPage() {
       ),
     },
     {
-      key: 'status',
-      header: t('colStatus'),
+      key: 'actions',
+      header: t('actions'),
       render: (e) => {
-        const canDel = isAdmin || e.added_by === user?.id;
-        return (
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-            <Badge tone="income">
-              <CheckCircle2 size={12} /> {t('statusPaid')}
-            </Badge>
-            {canDel && (
-              <DropdownMenu
-                items={[
-                  {
-                    label: t('delete'),
-                    icon: <Trash2 size={14} />,
-                    danger: true,
-                    onClick: () => setConfirmDeleteId(e.id),
-                  },
-                ]}
-              />
-            )}
-          </div>
+        if (e.source === 'cashbook') {
+          return (
+            <span className="type-caption" style={{ fontSize: '0.74rem' }}>
+              {e.contraAccount || '—'}
+            </span>
+          );
+        }
+        const canDel = isAdmin || e.addedBy === user?.id;
+        return canDel ? (
+          <DropdownMenu
+            items={[
+              {
+                label: t('delete'),
+                icon: <Trash2 size={14} />,
+                danger: true,
+                onClick: () => setConfirmDeleteId(e.id),
+              },
+            ]}
+          />
+        ) : (
+          <span className="type-caption">—</span>
         );
       },
     },
   ], [t, language, isAdmin, user?.id]);
 
   if (membersQ.isLoading) {
-    return <PageSkeleton cards={4} rows={5} />;
+    return <PageSkeleton cards={3} rows={5} />;
   }
 
   // Member Selection Grid if none picked
-  if (!selectedMember) {
+  if (!selectedMember && !isBhegaMode) {
     return (
       <div className="page-stack animate-fade-in">
         <div>
           <h1 className="type-h1">{t('familyPortalTitle')}</h1>
-          <p className="type-caption">{t('familyPortalSubtitle')}</p>
+          <p className="type-caption">{t('syncedAndManualSubtitle')}</p>
         </div>
 
-        {members.length === 0 ? (
-          <div className="mh-card">
-            <EmptyState icon={UserIcon} message={t('noResults')} />
-          </div>
-        ) : (
-          <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 280px), 1fr))',
-              gap: 16,
-            }}
-          >
-            {members.map((m) => (
-              <div
-                key={m.id}
-                className="mh-card mh-card-interactive"
-                onClick={() => selectMember(m.id)}
-                onMouseEnter={() => prefetchMemberExpenses(m.id)}
-                onFocus={() => prefetchMemberExpenses(m.id)}
-                role="button"
-                tabIndex={0}
-                onKeyDown={(e) => e.key === 'Enter' && selectMember(m.id)}
-                style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 16 }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
-                  <Avatar name={m.name} size={46} tone="gold" />
-                  <div>
-                    <h2 className="type-h2">{m.name}</h2>
-                    <span className="type-caption">{t('navFamily')}</span>
-                  </div>
-                </div>
-                <div
-                  style={{
-                    paddingTop: 12,
-                    borderTop: '1px solid var(--border)',
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                    color: 'var(--primary)',
-                    fontWeight: 600,
-                    fontSize: '0.86rem',
-                  }}
-                >
-                  <span>{t('openLedger')}</span>
-                  <ChevronRight size={16} />
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 280px), 1fr))',
+            gap: 16,
+          }}
+        >
+          {members.map((m) => (
+            <div
+              key={m.id}
+              className="mh-card mh-card-interactive"
+              onClick={() => selectMember(m.id)}
+              onMouseEnter={() => prefetchMemberExpenses(m.id)}
+              onFocus={() => prefetchMemberExpenses(m.id)}
+              role="button"
+              tabIndex={0}
+              onKeyDown={(e) => e.key === 'Enter' && selectMember(m.id)}
+              style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 16 }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
+                <Avatar name={m.name} size={46} tone="gold" />
+                <div style={{ minWidth: 0 }}>
+                  <h2 className="type-h2">{m.name}</h2>
+                  <span className="type-caption">
+                    {(m.mention_keywords || []).length > 0
+                      ? `${(m.mention_keywords || []).join(', ')}`
+                      : t('navFamily')}
+                  </span>
                 </div>
               </div>
-            ))}
+              <div
+                style={{
+                  paddingTop: 12,
+                  borderTop: '1px solid var(--border)',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  color: 'var(--primary)',
+                  fontWeight: 600,
+                  fontSize: '0.86rem',
+                }}
+              >
+                <span>{t('openLedger')}</span>
+                <ChevronRight size={16} />
+              </div>
+            </div>
+          ))}
+
+          {/* Built-in Bhega Kharch Card (Unmatched Cashbook Expenses) */}
+          <div
+            className="mh-card mh-card-interactive"
+            onClick={selectBhega}
+            onMouseEnter={prefetchBhegaExpenses}
+            onFocus={prefetchBhegaExpenses}
+            role="button"
+            tabIndex={0}
+            onKeyDown={(e) => e.key === 'Enter' && selectBhega()}
+            style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 16 }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
+              <Avatar name={t('bhegaKharchName')} size={46} tone="ink" />
+              <div style={{ minWidth: 0 }}>
+                <h2 className="type-h2">{t('bhegaKharchName')}</h2>
+                <span className="type-caption">{t('bhegaKharchSubtitle')}</span>
+              </div>
+            </div>
+            <div
+              style={{
+                paddingTop: 12,
+                borderTop: '1px solid var(--border)',
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                color: 'var(--primary)',
+                fontWeight: 600,
+                fontSize: '0.86rem',
+              }}
+            >
+              <span>{t('openLedger')}</span>
+              <ChevronRight size={16} />
+            </div>
           </div>
-        )}
+        </div>
       </div>
     );
   }
@@ -472,7 +594,7 @@ export default function ExpensesPage() {
         <div className="print-letterhead-brand">
           <BrandLogo size={36} />
           <div>
-            <h1>{selectedMember.name} · {t('familyPortalTitle')}</h1>
+            <h1>{ledgerName} · {t('familyPortalTitle')}</h1>
             <p>{t('brandFull')}</p>
           </div>
         </div>
@@ -484,21 +606,27 @@ export default function ExpensesPage() {
       {/* Header + Member Switcher Chips */}
       <div className="toolbar-row no-print">
         <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
-          <Avatar name={selectedMember.name} size={40} tone="ink" />
+          <Avatar name={ledgerName} size={40} tone="ink" />
           <div>
-            <h1 className="type-h1">{selectedMember.name}</h1>
-            <p className="type-caption">{t('familyPortalSubtitle')}</p>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <h1 className="type-h1">{ledgerName}</h1>
+              {isBhegaMode && <Badge tone="asset">{t('bhegaKharchBadge')}</Badge>}
+              {activeKeywords.map((kw) => (
+                <Badge key={kw} tone="gold">{kw}</Badge>
+              ))}
+            </div>
+            <p className="type-caption">{isBhegaMode ? t('bhegaKharchSubtitle') : t('syncedAndManualSubtitle')}</p>
           </div>
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          {expensesQ.dataUpdatedAt > 0 && (
+          {activeFeedQ.dataUpdatedAt > 0 && (
             <span className="type-caption hide-on-mobile">
-              {formatRelativeTime(expensesQ.dataUpdatedAt, language)}
+              {formatRelativeTime(activeFeedQ.dataUpdatedAt, language)}
             </span>
           )}
-          <IconButton label={t('refresh')} onClick={() => void expensesQ.refetch()}>
-            <RefreshCw size={16} className={expensesQ.isFetching ? 'animate-spin' : ''} />
+          <IconButton label={t('refresh')} onClick={() => void activeFeedQ.refetch()}>
+            <RefreshCw size={16} className={activeFeedQ.isFetching ? 'animate-spin' : ''} />
           </IconButton>
           <Button variant="secondary" size="sm" leftIcon={<Printer size={15} />} onClick={() => window.print()}>
             {!isMobile ? t('print') : null}
@@ -514,13 +642,14 @@ export default function ExpensesPage() {
       {/* Member Switcher Chips */}
       <div className="no-print" style={{ display: 'flex', alignItems: 'center', gap: 8, overflowX: 'auto', paddingBottom: 2 }}>
         {members.map((m) => {
-          const active = m.id === selectedMember.id;
+          const active = !isBhegaMode && m.id === selectedMember?.id;
           return (
             <button
               key={m.id}
               type="button"
               onClick={() => selectMember(m.id)}
               onMouseEnter={() => prefetchMemberExpenses(m.id)}
+              onFocus={() => prefetchMemberExpenses(m.id)}
               style={{
                 display: 'inline-flex',
                 alignItems: 'center',
@@ -542,95 +671,68 @@ export default function ExpensesPage() {
             </button>
           );
         })}
+
+        <button
+          type="button"
+          onClick={selectBhega}
+          onMouseEnter={prefetchBhegaExpenses}
+          onFocus={prefetchBhegaExpenses}
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 7,
+            padding: '6px 12px 6px 7px',
+            borderRadius: 'var(--radius-full)',
+            border: `1px solid ${isBhegaMode ? 'var(--gold-border)' : 'var(--border)'}`,
+            background: isBhegaMode ? 'var(--gold-tint)' : 'var(--bg-surface)',
+            color: isBhegaMode ? 'var(--text-primary)' : 'var(--text-secondary)',
+            fontWeight: isBhegaMode ? 700 : 500,
+            fontSize: '0.84rem',
+            cursor: 'pointer',
+            whiteSpace: 'nowrap',
+            flexShrink: 0,
+          }}
+        >
+          <Avatar name={t('bhegaKharchName')} size={22} tone={isBhegaMode ? 'gold' : 'ink'} />
+          <span>{t('bhegaKharchName')}</span>
+        </button>
       </div>
 
-      {expensesQ.isLoading ? (
-        <PageSkeleton cards={4} rows={5} />
+      {/* Unread Admin Add-Expense Reminder Banner */}
+      {memberReminder && (
+        <div className="no-print">
+          <InlineBanner
+            tone="info"
+            title={memberReminder.title}
+            message={memberReminder.message}
+            actionLabel={canAddExpense ? t('newExpense') : undefined}
+            onAction={canAddExpense ? openNewExpenseDrawer : undefined}
+            onDismiss={() => {
+              void notificationApi.markRead(memberReminder.id).catch(() => {});
+              queryClient.setQueryData(queryKeys.notifications, (old: any) =>
+                (old || []).map((n: any) => (n.id === memberReminder.id ? { ...n, is_read: true } : n))
+              );
+            }}
+          />
+        </div>
+      )}
+
+      {activeFeedQ.isLoading ? (
+        <PageSkeleton cards={3} rows={5} />
       ) : (
         <>
-          {/* 4 KPI Tiles */}
-          <div className="kpi-grid-4">
+          {/* 3 Clean KPI Tiles (No Chart / No Hardcoded Categories) */}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 220px), 1fr))', gap: 14 }}>
             <KpiTile
               label={t('totalSpent')}
               value={totalSpent}
-              deltaLabel={`${filteredExpenses.length}`}
+              deltaLabel={`${filteredRows.length} (${cashbookMatchCount} ${t('cashbookAutoBadge')})`}
               deltaTone="expense"
               valueColor="var(--expense)"
             />
             <KpiTile label={t('avgPerVoucher')} value={avgExpense} />
             <KpiTile label={t('biggestExpense')} value={maxExpense} />
-            <KpiTile
-              label={t('activeCategories')}
-              value={categoryBreakdown.length}
-              isCurrency={false}
-              subtext={`${CATEGORIES.length} total`}
-            />
           </div>
-
-          {/* Donut Chart + Category Allocation Table */}
-          {categoryBreakdown.length > 0 && (
-            <div
-              className="mh-card"
-              style={{
-                padding: 20,
-                display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 290px), 1fr))',
-                gap: 24,
-                alignItems: 'center',
-              }}
-            >
-              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12 }}>
-                <h2 className="type-h2" style={{ alignSelf: 'flex-start' }}>{t('categoryAllocation')}</h2>
-                <DonutChart
-                  centerLabel={t('totalSpent')}
-                  centerValue={formatPaiseINR(totalSpentPaise)}
-                  slices={categoryBreakdown.map((c) => ({
-                    label: c.name,
-                    value: c.total,
-                    color: c.color,
-                  }))}
-                />
-              </div>
-
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 12, minWidth: 0 }}>
-                {categoryBreakdown.map((cat) => (
-                  <div key={cat.name} style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, fontSize: '0.86rem' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-                        <span style={{ width: 9, height: 9, borderRadius: '50%', background: cat.color, flexShrink: 0 }} />
-                        <span style={{ fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                          {cat.name}
-                        </span>
-                        <span className="type-caption">({cat.count})</span>
-                      </div>
-                      <div className="amt-cell" style={{ fontWeight: 700, flexShrink: 0 }}>
-                        {formatPaiseINR(cat.totalPaise)}{' '}
-                        <span className="type-caption">({cat.percent.toFixed(1)}%)</span>
-                      </div>
-                    </div>
-                    <div
-                      style={{
-                        width: '100%',
-                        height: 7,
-                        borderRadius: 'var(--radius-full)',
-                        background: 'var(--bg-subtle)',
-                        overflow: 'hidden',
-                      }}
-                    >
-                      <div
-                        style={{
-                          width: `${Math.min(100, Math.max(2, cat.percent))}%`,
-                          height: '100%',
-                          background: cat.color,
-                          borderRadius: 'var(--radius-full)',
-                        }}
-                      />
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
 
           {/* Filter Toolbar */}
           <div className="mh-card no-print" style={{ padding: 12, display: 'flex', flexWrap: 'wrap', gap: 10, justifyContent: 'space-between', alignItems: 'center' }}>
@@ -643,22 +745,40 @@ export default function ExpensesPage() {
                   leftIcon={<Search size={15} />}
                 />
               </div>
-              <div style={{ minWidth: 155 }}>
-                <Select value={selectedCategoryFilter} onChange={(e) => setSelectedCategoryFilter(e.target.value)}>
-                  <option value="all">{t('allCategories')}</option>
-                  {availableCategories.map((c) => (
-                    <option key={c} value={c}>{c}</option>
-                  ))}
-                </Select>
-              </div>
-              <div style={{ minWidth: 150 }}>
-                <Select value={periodFilter} onChange={(e) => setPeriodFilter(e.target.value as any)}>
-                  <option value="all">{t('periodAll')}</option>
-                  <option value="this_month">{t('periodThisMonth')}</option>
-                  <option value="last_month">{t('periodLastMonth')}</option>
-                  <option value="this_year">{t('periodThisYear')}</option>
-                </Select>
-              </div>
+              {!isBhegaMode && (
+                <div style={{ minWidth: 165 }}>
+                  <Select value={sourceFilter} onChange={(e) => setSourceFilter(e.target.value as any)}>
+                    <option value="all">{t('filterAllSources')}</option>
+                    <option value="cashbook">{t('filterCashbookOnly')}</option>
+                    <option value="manual">{t('filterManualOnly')}</option>
+                  </Select>
+                </div>
+              )}
+              {availableCashbookAccounts.length > 1 && (
+                <div style={{ minWidth: 185 }}>
+                  <Select value={accountFilter} onChange={(e) => setAccountFilter(e.target.value)}>
+                    <option value="all">{t('allExpenseAccountsFilter')}</option>
+                    {availableCashbookAccounts.map((acc) => (
+                      <option key={acc.fullName} value={acc.fullName}>
+                        {acc.label}
+                      </option>
+                    ))}
+                  </Select>
+                </div>
+              )}
+              <PeriodFilterControl
+                selection={periodFilter}
+                customStart={filterStartDate}
+                customEnd={filterEndDate}
+                onSelectionChange={setPeriodFilter}
+                onCustomStartChange={setFilterStartDate}
+                onCustomEndChange={setFilterEndDate}
+                financialYears={latestFourFys}
+                allLabel={t('periodAll')}
+                byDateLabel={t('periodByDate')}
+                fromLabel={t('fyStartLabel')}
+                toLabel={t('fyEndLabel')}
+              />
             </div>
 
             <SegmentedTabs
@@ -673,31 +793,36 @@ export default function ExpensesPage() {
 
           {viewMode === 'table' ? (
             <DataTable
-              rows={filteredExpenses}
+              rows={filteredRows}
               columns={columns}
-              getRowKey={(e) => e.id}
+              getRowKey={(e) => e.rowKey}
               showToolbar
               columnsLabel={t('columns')}
               exportLabel={t('exportCsv')}
               onExport={() =>
                 exportToCSV(
-                  `${selectedMember.name}-expenses.csv`,
-                  [t('colDate'), t('accountType'), t('particulars'), t('balance')],
-                  filteredExpenses.map((e) => [e.date, e.category, e.description || '', e.amount])
+                  `${ledgerName}-expenses.csv`,
+                  [t('colDate'), t('mentionedIn'), t('particulars'), t('balance')],
+                  filteredRows.map((e) => [
+                    e.date,
+                    e.source === 'cashbook' ? `${e.accountGujaratiName} (${e.accountName})` : t('manualEntryBadge'),
+                    e.description || '',
+                    e.amount,
+                  ])
                 )
               }
               emptyState={<EmptyState icon={UserIcon} message={t('noResults')} />}
             />
-          ) : filteredExpenses.length === 0 ? (
+          ) : filteredRows.length === 0 ? (
             <div className="mh-card">
               <EmptyState icon={UserIcon} message={t('noResults')} />
             </div>
           ) : isMobile ? (
             <div className="mh-card" style={{ overflow: 'hidden' }}>
-              {filteredExpenses.map((e) => {
-                const canDel = isAdmin || e.added_by === user?.id;
+              {filteredRows.map((e) => {
+                const canDel = e.source === 'manual' && (isAdmin || e.addedBy === user?.id);
                 return (
-                  <div key={e.id} className="ledger-mobile-card">
+                  <div key={e.rowKey} className="ledger-mobile-card">
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
                       <span style={{ fontWeight: 700, fontSize: '0.84rem', color: 'var(--text-primary)' }}>
                         {formatDisplayDate(e.date, language)}
@@ -721,26 +846,46 @@ export default function ExpensesPage() {
                         )}
                       </div>
                     </div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
-                      <span className="clamp-2" style={{ color: 'var(--text-secondary)', fontSize: '0.86rem', flex: 1 }}>
-                        {e.description || '–'}
-                      </span>
-                      <Badge tone="gold">{e.category}</Badge>
+                    <div className="clamp-2" style={{ color: 'var(--text-primary)', fontSize: '0.86rem' }}>
+                      {e.description ? (
+                        <HighlightKeyword text={e.description} keyword={e.matchedKeyword} />
+                      ) : (
+                        '–'
+                      )}
+                    </div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      {e.source === 'cashbook' ? (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <Badge tone="asset">
+                            <BookOpen size={11} /> {e.accountGujaratiName}
+                          </Badge>
+                          {e.matchedKeyword && <Badge tone="gold">{e.matchedKeyword}</Badge>}
+                        </div>
+                      ) : (
+                        <Badge tone="neutral">{t('manualEntryBadge')}</Badge>
+                      )}
                     </div>
                   </div>
                 );
               })}
             </div>
           ) : (
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 290px), 1fr))', gap: 12 }}>
-              {filteredExpenses.map((e) => {
-                const canDel = isAdmin || e.added_by === user?.id;
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 300px), 1fr))', gap: 12 }}>
+              {filteredRows.map((e) => {
+                const canDel = e.source === 'manual' && (isAdmin || e.addedBy === user?.id);
                 return (
-                  <div key={e.id} className="mh-card" style={{ padding: 14, minHeight: 64, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div key={e.rowKey} className="mh-card" style={{ padding: 14, minHeight: 64, display: 'flex', flexDirection: 'column', gap: 8 }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                       <span style={{ fontWeight: 700, fontSize: '0.86rem' }}>{formatDisplayDate(e.date, language)}</span>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                        <Badge tone="gold">{e.category}</Badge>
+                        {e.source === 'cashbook' ? (
+                          <Badge tone="asset">
+                            <BookOpen size={11} /> {t('cashbookAutoBadge')}
+                          </Badge>
+                        ) : (
+                          <Badge tone="neutral">{t('manualEntryBadge')}</Badge>
+                        )}
+                        {e.matchedKeyword && <Badge tone="gold">{e.matchedKeyword}</Badge>}
                         {canDel && (
                           <DropdownMenu
                             items={[
@@ -755,11 +900,19 @@ export default function ExpensesPage() {
                         )}
                       </div>
                     </div>
-                    <div className="clamp-2" title={e.description || ''} style={{ color: 'var(--text-secondary)', fontSize: '0.88rem' }}>
-                      {e.description || '–'}
+                    <div className="clamp-2" title={e.description || ''} style={{ color: 'var(--text-primary)', fontSize: '0.9rem' }}>
+                      {e.description ? (
+                        <HighlightKeyword text={e.description} keyword={e.matchedKeyword} />
+                      ) : (
+                        '–'
+                      )}
                     </div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: 8, borderTop: '1px solid var(--border)' }}>
-                      <Badge tone="income"><CheckCircle2 size={11} /> {t('statusPaid')}</Badge>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: 8, borderTop: '1px solid var(--border)', gap: 8 }}>
+                      <span className="type-caption" style={{ fontSize: '0.75rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {e.source === 'cashbook'
+                          ? `${t('mentionedIn')}: ${e.accountGujaratiName} (${e.accountName})`
+                          : ledgerName}
+                      </span>
                       <span className="amt-cell text-debit" style={{ fontWeight: 800, fontSize: '1rem' }}>
                         {formatPaiseINR(toPaise(e.amount))}
                       </span>
@@ -772,12 +925,12 @@ export default function ExpensesPage() {
         </>
       )}
 
-      {/* New Expense Drawer */}
+      {/* New Expense Drawer (Simplified, no Category chart clutter) */}
       <Drawer
         open={showExpenseDrawer}
         onClose={requestCloseExpenseDrawer}
-        title={`${t('newExpense')} · ${selectedMember.name}`}
-        maxWidth={520}
+        title={`${t('newExpense')} · ${ledgerName}`}
+        maxWidth={500}
         footer={
           <>
             <Button variant="secondary" onClick={requestCloseExpenseDrawer}>
@@ -804,30 +957,17 @@ export default function ExpensesPage() {
           }}
           style={{ display: 'flex', flexDirection: 'column', gap: 16 }}
         >
-          {expenseError && (
-            <div className="mh-badge mh-badge-debit" style={{ padding: '8px 12px', borderRadius: 10 }}>
-              {expenseError}
-            </div>
-          )}
+          {expenseError && <InlineBanner tone="error" message={expenseError} />}
 
           <div className="form-section-title">{t('basicInfo')}</div>
-          <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: 12 }}>
-            <DatePickerWithPresets
-              label={t('colDate')}
-              value={expenseDate}
-              onChange={(v) => setExpenseDate(v)}
-              todayLabel={t('today')}
-              yesterdayLabel={t('yesterday')}
-              required
-            />
-            <SearchableCombobox
-              label={t('accountType')}
-              value={category}
-              onChange={(v) => setCategory(v)}
-              options={availableCategories}
-              required
-            />
-          </div>
+          <DatePickerWithPresets
+            label={t('colDate')}
+            value={expenseDate}
+            onChange={(v) => setExpenseDate(v)}
+            todayLabel={t('today')}
+            yesterdayLabel={t('yesterday')}
+            required
+          />
 
           <div className="form-section-title">{t('amountsAndPayment')}</div>
           <AmountInput
@@ -871,7 +1011,7 @@ export default function ExpensesPage() {
         onConfirm={handleConfirmDelete}
         title={t('deleteEntryTitle')}
         description={(() => {
-          const exp = expenses.find((x) => x.id === confirmDeleteId);
+          const exp = manualExpenses.find((x) => x.id === confirmDeleteId);
           return exp
             ? `${t('deleteEntryDescPrefix')} "${exp.description || exp.category}" (${formatPaiseINR(toPaise(exp.amount))}, ${formatDisplayDate(exp.date, language)})? ${t('deleteIrreversibleNote')}`
             : t('deleteIrreversibleNote');

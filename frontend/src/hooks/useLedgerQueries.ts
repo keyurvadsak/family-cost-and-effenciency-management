@@ -5,8 +5,12 @@ import {
   expenseApi,
   businessApi,
   consolidatedApi,
+  notificationApi,
+  financialYearApi,
+  adminApi,
   type FamilyMember,
   type FamilyExpense,
+  type FamilyExpenseFeed,
   type Business,
   type BusinessRecord,
   type BusinessInvestment,
@@ -31,12 +35,23 @@ export function prefetchAfterLogin() {
     queryKey: queryKeys.consolidatedSummary('default'),
     queryFn: () => consolidatedApi.getSummary(),
   });
+  void queryClient.prefetchQuery({
+    queryKey: queryKeys.financialYears,
+    queryFn: () => financialYearApi.list(),
+  });
 }
 
 export function prefetchMemberExpenses(memberId: number) {
   void queryClient.prefetchQuery({
-    queryKey: queryKeys.familyExpenses(memberId),
-    queryFn: () => expenseApi.listByMember(memberId),
+    queryKey: queryKeys.familyExpensesFeed(memberId),
+    queryFn: () => expenseApi.getFeedByMember(memberId),
+  });
+}
+
+export function prefetchBhegaExpenses() {
+  void queryClient.prefetchQuery({
+    queryKey: queryKeys.bhegaExpensesFeed,
+    queryFn: () => expenseApi.getBhegaFeed(),
   });
 }
 
@@ -53,20 +68,26 @@ export function prefetchBusinessDetail(bizId: number) {
 
 export function prefetchConsolidatedPortal() {
   void queryClient.prefetchQuery({
-    queryKey: queryKeys.consolidatedSummary('default'),
+    queryKey: queryKeys.consolidatedSummary('all:all'),
     queryFn: () => consolidatedApi.getSummary(),
   });
   void queryClient.prefetchQuery({
-    queryKey: queryKeys.consolidatedTree,
+    queryKey: queryKeys.consolidatedTree('', ''),
     queryFn: () => consolidatedApi.getAccountsTree(),
   });
 }
 
-export function prefetchAccountStatement(account: string) {
+export function prefetchAccountStatement(account: string, startDate?: string, endDate?: string) {
   if (!account) return;
+  const s = startDate || '';
+  const e = endDate || '';
   void queryClient.prefetchQuery({
-    queryKey: queryKeys.accountStatement(account, ''),
-    queryFn: () => consolidatedApi.getAccountStatement(account),
+    queryKey: queryKeys.accountStatement(account, '', s, e),
+    queryFn: () =>
+      consolidatedApi.getAccountStatement(account, {
+        ...(s ? { start_date: s } : {}),
+        ...(e ? { end_date: e } : {}),
+      }),
   });
 }
 
@@ -120,25 +141,39 @@ export function useBusinessInvestmentsQuery(bizId: number | null) {
   });
 }
 
-export function useConsolidatedSummaryQuery() {
+export function useConsolidatedSummaryQuery(startDate?: string, endDate?: string, enabled = true) {
+  const s = startDate || '';
+  const e = endDate || '';
   return useQuery({
-    queryKey: queryKeys.consolidatedSummary('default'),
-    queryFn: () => consolidatedApi.getSummary(),
-  });
-}
-
-export function useConsolidatedTreeQuery(enabled = true) {
-  return useQuery({
-    queryKey: queryKeys.consolidatedTree,
-    queryFn: () => consolidatedApi.getAccountsTree(),
+    queryKey: queryKeys.consolidatedSummary(`${s || 'all'}:${e || 'all'}`),
+    queryFn: () =>
+      consolidatedApi.getSummary({
+        ...(s ? { start_date: s } : {}),
+        ...(e ? { end_date: e } : {}),
+      }),
     enabled,
   });
 }
 
-export function useBalanceSheetQuery(asOfDate: string, enabled = true) {
+export function useConsolidatedTreeQuery(enabled = true, startDate?: string, endDate?: string) {
+  const s = startDate || '';
+  const e = endDate || '';
   return useQuery({
-    queryKey: queryKeys.balanceSheet(asOfDate),
-    queryFn: () => consolidatedApi.getBalanceSheet(asOfDate),
+    queryKey: queryKeys.consolidatedTree(s, e),
+    queryFn: () =>
+      consolidatedApi.getAccountsTree(
+        s || e ? { ...(s ? { start_date: s } : {}), ...(e ? { end_date: e } : {}) } : undefined
+      ),
+    enabled,
+  });
+}
+
+export function useBalanceSheetQuery(startDate?: string, endDate?: string, enabled = true) {
+  const s = startDate || '';
+  const e = endDate || '';
+  return useQuery({
+    queryKey: queryKeys.balanceSheet(s, e),
+    queryFn: () => consolidatedApi.getBalanceSheet(undefined, s || undefined, e || undefined),
     enabled,
   });
 }
@@ -151,10 +186,20 @@ export function useIncomeStatementQuery(startDate: string, endDate: string, enab
   });
 }
 
-export function useAccountStatementQuery(account: string | null) {
+export function useAccountStatementQuery(
+  account: string | null,
+  startDate?: string,
+  endDate?: string
+) {
+  const s = startDate || '';
+  const e = endDate || '';
   return useQuery({
-    queryKey: queryKeys.accountStatement(account ?? '', ''),
-    queryFn: () => consolidatedApi.getAccountStatement(account!),
+    queryKey: queryKeys.accountStatement(account ?? '', '', s, e),
+    queryFn: () =>
+      consolidatedApi.getAccountStatement(account!, {
+        ...(s ? { start_date: s } : {}),
+        ...(e ? { end_date: e } : {}),
+      }),
     enabled: Boolean(account),
     retry: 1,
     retryDelay: 250,
@@ -169,6 +214,75 @@ export function useConsolidatedAccountsListQuery(enabled = false) {
   });
 }
 
+export function useFamilyExpenseFeedQuery(memberId: number | null) {
+  return useQuery({
+    queryKey: queryKeys.familyExpensesFeed(memberId ?? 0),
+    queryFn: () => expenseApi.getFeedByMember(memberId!),
+    enabled: Boolean(memberId),
+  });
+}
+
+export function useBhegaExpenseFeedQuery(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.bhegaExpensesFeed,
+    queryFn: () => expenseApi.getBhegaFeed(),
+    enabled,
+  });
+}
+
+export function useNotificationsQuery(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.notifications,
+    queryFn: () => notificationApi.list(),
+    enabled,
+    refetchInterval: 30000,
+  });
+}
+
+export function useFinancialYearsQuery(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.financialYears,
+    queryFn: () => financialYearApi.list(),
+    enabled,
+  });
+}
+
+export function useAdminOverviewQuery(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.adminOverview,
+    queryFn: () => adminApi.getOverview(),
+    enabled,
+  });
+}
+
+export function useAdminAuditLogsQuery(
+  params?: { start_date?: string; end_date?: string; actor_user_id?: number },
+  enabled = true
+) {
+  const key = JSON.stringify(params || {});
+  return useQuery({
+    queryKey: queryKeys.adminAuditLogs(key),
+    queryFn: () => adminApi.getAuditLogs(params),
+    enabled,
+  });
+}
+
+export function useAdminNotificationsQuery(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.adminNotifications,
+    queryFn: () => adminApi.getAdminNotifications(),
+    enabled,
+  });
+}
+
+export function useConsolidatedBatchesQuery(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.consolidatedBatches,
+    queryFn: () => consolidatedApi.getBatches(),
+    enabled,
+  });
+}
+
 // ═══════════════════════════════════════════════════════════════
 // OPTIMISTIC MUTATIONS WITH ROLLBACK & TARGETED INVALIDATION
 // ═══════════════════════════════════════════════════════════════
@@ -179,30 +293,42 @@ export function useCreateExpenseMutation(memberId: number) {
     mutationFn: (payload: {
       family_member_id: number;
       amount: number;
-      category: string;
+      category?: string;
       description?: string;
       date?: string;
     }) => expenseApi.create(payload),
     onMutate: async (payload) => {
       const key = queryKeys.familyExpenses(memberId);
+      const feedKey = queryKeys.familyExpensesFeed(memberId);
       await qc.cancelQueries({ queryKey: key });
+      await qc.cancelQueries({ queryKey: feedKey });
       const prev = qc.getQueryData<FamilyExpense[]>(key);
+      const prevFeed = qc.getQueryData<FamilyExpenseFeed>(feedKey);
       const optimistic: FamilyExpense = {
         id: -Date.now(),
         family_member_id: payload.family_member_id,
         amount: payload.amount,
-        category: payload.category,
+        category: payload.category || 'ઘરખર્ચ',
         description: payload.description || null,
         date: payload.date || new Date().toISOString().split('T')[0],
         added_by: null,
         created_at: new Date().toISOString(),
       };
       qc.setQueryData<FamilyExpense[]>(key, (old) => [optimistic, ...(old || [])]);
-      return { prev };
+      if (prevFeed) {
+        qc.setQueryData<FamilyExpenseFeed>(feedKey, {
+          ...prevFeed,
+          manual_expenses: [optimistic, ...prevFeed.manual_expenses],
+        });
+      }
+      return { prev, prevFeed };
     },
     onError: (_err, _vars, ctx) => {
       if (ctx?.prev) {
         qc.setQueryData(queryKeys.familyExpenses(memberId), ctx.prev);
+      }
+      if (ctx?.prevFeed) {
+        qc.setQueryData(queryKeys.familyExpensesFeed(memberId), ctx.prevFeed);
       }
     },
     onSuccess: (created) => {
@@ -212,6 +338,8 @@ export function useCreateExpenseMutation(memberId: number) {
         const withoutTemp = list.filter((item) => item.id > 0);
         return [created, ...withoutTemp].sort((a, b) => b.date.localeCompare(a.date));
       });
+      void qc.invalidateQueries({ queryKey: queryKeys.familyExpensesFeed(memberId) });
+      void qc.invalidateQueries({ queryKey: queryKeys.notifications });
     },
   });
 }
@@ -222,15 +350,30 @@ export function useDeleteExpenseMutation(memberId: number) {
     mutationFn: (id: number) => expenseApi.delete(id),
     onMutate: async (id) => {
       const key = queryKeys.familyExpenses(memberId);
+      const feedKey = queryKeys.familyExpensesFeed(memberId);
       await qc.cancelQueries({ queryKey: key });
+      await qc.cancelQueries({ queryKey: feedKey });
       const prev = qc.getQueryData<FamilyExpense[]>(key);
+      const prevFeed = qc.getQueryData<FamilyExpenseFeed>(feedKey);
       qc.setQueryData<FamilyExpense[]>(key, (old) => (old || []).filter((e) => e.id !== id));
-      return { prev };
+      if (prevFeed) {
+        qc.setQueryData<FamilyExpenseFeed>(feedKey, {
+          ...prevFeed,
+          manual_expenses: prevFeed.manual_expenses.filter((e) => e.id !== id),
+        });
+      }
+      return { prev, prevFeed };
     },
     onError: (_err, _id, ctx) => {
       if (ctx?.prev) {
         qc.setQueryData(queryKeys.familyExpenses(memberId), ctx.prev);
       }
+      if (ctx?.prevFeed) {
+        qc.setQueryData(queryKeys.familyExpensesFeed(memberId), ctx.prevFeed);
+      }
+    },
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.familyExpensesFeed(memberId) });
     },
   });
 }
@@ -239,22 +382,26 @@ export function useSaveBusinessRecordMutation(bizId: number) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (payload: {
+      recordId?: number | null;
       business_id: number;
       date: string;
       cost: number;
       revenue: number;
       expenses: number;
       custom_data: Record<string, any>;
-    }) => businessApi.saveRecord(payload),
+    }) => {
+      const { recordId, ...body } = payload;
+      return recordId ? businessApi.updateRecord(recordId, body) : businessApi.saveRecord(body);
+    },
     onSuccess: (updated) => {
       const key = queryKeys.businessRecords(bizId);
       qc.setQueryData<BusinessRecord[]>(key, (old) => {
         const prev = old || [];
-        const idx = prev.findIndex((r) => r.date === updated.date || r.id === updated.id);
+        const idx = prev.findIndex((r) => r.id === updated.id || r.date === updated.date);
         if (idx > -1) {
           const copy = [...prev];
           copy[idx] = updated;
-          return copy;
+          return copy.sort((a, b) => b.date.localeCompare(a.date));
         }
         return [updated, ...prev].sort((a, b) => b.date.localeCompare(a.date));
       });
@@ -353,12 +500,26 @@ export function useDeleteBusinessMutation() {
 export function useCreateFamilyMemberMutation() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (payload: { name: string; allowed_user_ids: number[] }) =>
-      familyApi.create(payload.name, payload.allowed_user_ids),
+    mutationFn: (payload: {
+      name: string;
+      allowed_user_ids: number[];
+      cashbook_accounts?: string[];
+      mention_keywords?: string[];
+      opts?: { avatar_color?: string; is_active?: boolean; expense_notify_user_ids?: number[] };
+    }) =>
+      familyApi.create(
+        payload.name,
+        payload.allowed_user_ids,
+        payload.cashbook_accounts,
+        payload.mention_keywords,
+        payload.opts
+      ),
     onSuccess: (created) => {
       qc.setQueryData<FamilyMember[]>(queryKeys.familyMembers, (old) =>
         [...(old || []), created].sort((a, b) => a.name.localeCompare(b.name))
       );
+      void qc.invalidateQueries({ queryKey: queryKeys.notifications });
+      void qc.invalidateQueries({ queryKey: queryKeys.bhegaExpensesFeed });
     },
   });
 }
@@ -380,12 +541,18 @@ export function useDeleteFamilyMemberMutation() {
         qc.setQueryData(queryKeys.familyMembers, ctx.prev);
       }
     },
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.bhegaExpensesFeed });
+    },
   });
 }
 
 export function useInvalidateConsolidated() {
   const qc = useQueryClient();
-  return () => qc.invalidateQueries({ queryKey: ['consolidated'] });
+  return () => {
+    void qc.invalidateQueries({ queryKey: ['consolidated'] });
+    void qc.invalidateQueries({ queryKey: ['family', 'expensesFeed'] });
+  };
 }
 
 export function useUpdateConsolidatedAccountMutation() {

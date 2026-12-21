@@ -8,13 +8,10 @@ import {
   ChevronRight,
   Search,
   Printer,
-  CheckCircle2,
-  Clock,
   LayoutGrid,
   Table as TableIcon,
   UserCheck,
   TrendingUp,
-  Calculator,
   Edit3,
   BookOpen,
   Coins,
@@ -24,21 +21,29 @@ import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { useLanguage } from '../context/LanguageContext';
 import { useIsMobile } from '../hooks/useMediaQuery';
-import { businessApi, formatApiError, type Business, type BusinessRecord } from '../api';
+import { formatApiError, type Business, type BusinessRecord } from '../api';
 import {
   useBusinessesQuery,
   useUsersQuery,
   useBusinessRecordsQuery,
   useBusinessInvestmentsQuery,
-  useCreateBusinessMutation,
-  useDeleteBusinessMutation,
   useSaveBusinessRecordMutation,
   useDeleteBusinessRecordMutation,
   useSaveInvestmentMutation,
   useDeleteInvestmentMutation,
   prefetchBusinessDetail,
+  useFinancialYearsQuery,
 } from '../hooks/useLedgerQueries';
-import { queryClient, queryKeys } from '../lib/queryClient';
+import { isDateWithinBounds } from '../lib/dateFilters';
+import { PeriodFilterControl, usePeriodFilterState } from '../components/ui/PeriodFilterControl';
+import {
+  normalizeCustomColumns,
+  evaluateCustomColumn,
+  evaluateCustomColumnFooter,
+  formatCustomColumnValue,
+  RESERVED_COLUMN_KEYS,
+} from '../lib/customColumns';
+import { ManageColumnsDrawer } from '../components/business/ManageColumnsDrawer';
 import {
   exportToCSV,
   formatDisplayDate,
@@ -51,11 +56,9 @@ import { getIstTodayIso } from '../lib/dateInput';
 import { Button, IconButton } from '../components/ui/Button';
 import {
   AmountInput,
-  ChipSelector,
   DatePickerWithPresets,
   Input,
   SearchableCombobox,
-  Select,
 } from '../components/ui/FormControls';
 import { Badge } from '../components/ui/Badge';
 import { KpiTile } from '../components/ui/KpiTile';
@@ -71,7 +74,9 @@ import { BarComparisonChart, WaterfallChart } from '../components/ui/Charts';
 import { BrandLogo } from '../components/ui/BrandLogo';
 import EmptyState from '../components/ui/EmptyState';
 
-type AccountantTab = 'ledger' | 'pl_statement' | 'capital' | 'ratios';
+type AccountantTab = 'ledger' | 'pl_statement' | 'capital';
+
+const qtyFormatter = new Intl.NumberFormat('en-IN', { maximumFractionDigits: 2 });
 
 export default function BusinessPage() {
   const { user, isAdmin } = useAuth();
@@ -81,12 +86,14 @@ export default function BusinessPage() {
   const [searchParams, setSearchParams] = useSearchParams();
 
   const bizIdParam = searchParams.get('biz');
+  const addParam = searchParams.get('add');
   const selectedBizId = bizIdParam ? parseInt(bizIdParam, 10) : null;
 
   const businessesQ = useBusinessesQuery();
   const usersQ = useUsersQuery();
   const recordsQ = useBusinessRecordsQuery(selectedBizId);
   const investmentsQ = useBusinessInvestmentsQuery(selectedBizId);
+  const fyQ = useFinancialYearsQuery();
 
   const businesses = businessesQ.data || [];
   const allUsers = usersQ.data || [];
@@ -97,8 +104,6 @@ export default function BusinessPage() {
   const investments = investmentsQ.data || [];
 
   // Mutations
-  const createBizMut = useCreateBusinessMutation();
-  const deleteBizMut = useDeleteBusinessMutation();
   const saveRecordMut = useSaveBusinessRecordMutation(selectedBizId || 0);
   const deleteRecordMut = useDeleteBusinessRecordMutation(selectedBizId || 0);
   const saveInvMut = useSaveInvestmentMutation(selectedBizId || 0);
@@ -107,9 +112,16 @@ export default function BusinessPage() {
   // Controls
   const [activeTab, setActiveTab] = useState<AccountantTab>('ledger');
   const [searchQuery, setSearchQuery] = useState('');
-  const [periodFilter, setPeriodFilter] = useState<
-    'all' | '30days' | '6months' | 'fy_current' | 'fy_prev'
-  >('all');
+  const {
+    selection: periodFilter,
+    setSelection: setPeriodFilter,
+    customStart: filterStartDate,
+    setCustomStart: setFilterStartDate,
+    customEnd: filterEndDate,
+    setCustomEnd: setFilterEndDate,
+    latestFourFys,
+    bounds: activeBounds,
+  } = usePeriodFilterState(fyQ.data);
   const [viewMode, setViewMode] = useState<'cards' | 'table'>(() =>
     typeof window !== 'undefined' && window.innerWidth < 768 ? 'cards' : 'table'
   );
@@ -119,44 +131,37 @@ export default function BusinessPage() {
   }, [isMobile]);
 
   // Drawers & Dialogs
-  const [showBizDrawer, setShowBizDrawer] = useState(false);
   const [showRecordDrawer, setShowRecordDrawer] = useState(false);
   const [inspectRecord, setInspectRecord] = useState<
-    (BusinessRecord & { profit: number; margin: number; voucher: string; particulars: string; mode: string; status: string }) | null
+    | (BusinessRecord & {
+      profit: number;
+      margin: number;
+      production: number;
+      profitPerProduction: number | null;
+      extraEntries: { key: string; value: string }[];
+    })
+    | null
   >(null);
   const [showInvDrawer, setShowInvDrawer] = useState(false);
   const [showAddColumnDrawer, setShowAddColumnDrawer] = useState(false);
-  const [confirmDeleteBiz, setConfirmDeleteBiz] = useState<Business | null>(null);
   const [confirmDeleteRecId, setConfirmDeleteRecId] = useState<number | null>(null);
   const [confirmDeleteInvId, setConfirmDeleteInvId] = useState<number | null>(null);
   const [showDiscardConfirm, setShowDiscardConfirm] = useState<(() => void) | null>(null);
   const [recordError, setRecordError] = useState<string | null>(null);
   const [invError, setInvError] = useState<string | null>(null);
 
-  // Create business state
-  const [bizName, setBizName] = useState('');
-  const [bizDesc, setBizDesc] = useState('');
-  const [bizManagerId, setBizManagerId] = useState('');
-  const [initialBizSnap, setInitialBizSnap] = useState<Record<string, unknown> | null>(null);
-  const [bizError, setBizError] = useState<string | null>(null);
-
-  // Voucher form state
+  // Entry form state
   const [editingRecordId, setEditingRecordId] = useState<number | null>(null);
   const [bizDate, setBizDate] = useState(() => getIstTodayIso());
-  const [bizVoucherNo, setBizVoucherNo] = useState('');
-  const [bizParticulars, setBizParticulars] = useState('');
-  const [bizPaymentMode, setBizPaymentMode] = useState('રોકડ (Cash)');
-  const [bizStatus, setBizStatus] = useState<'ચૂકવેલ' | 'બાકી'>('ચૂકવેલ');
   const [bizRevenue, setBizRevenue] = useState('');
   const [bizCost, setBizCost] = useState('');
   const [bizExpenses, setBizExpenses] = useState('');
+  const [bizProduction, setBizProduction] = useState('');
   const [customFields, setCustomFields] = useState<{ key: string; value: string }[]>([]);
   const [globalCustomValues, setGlobalCustomValues] = useState<Record<string, string>>({});
   const [initialRecordSnap, setInitialRecordSnap] = useState<Record<string, unknown> | null>(null);
   const [newFieldName, setNewFieldName] = useState('');
   const [newFieldValue, setNewFieldValue] = useState('');
-  const [newGlobalColumnName, setNewGlobalColumnName] = useState('');
-  const [colSaving, setColSaving] = useState(false);
 
   // Investment form state
   const [invPersonName, setInvPersonName] = useState('');
@@ -165,41 +170,34 @@ export default function BusinessPage() {
   const [invType, setInvType] = useState<'INVESTMENT' | 'WITHDRAWAL'>('INVESTMENT');
   const [initialInvSnap, setInitialInvSnap] = useState<Record<string, unknown> | null>(null);
 
-  const isBizDirty = useMemo(
-    () => isSnapshotDirty(initialBizSnap, { name: bizName, desc: bizDesc, managerId: bizManagerId }),
-    [initialBizSnap, bizName, bizDesc, bizManagerId]
-  );
-
   const isVoucherDirty = useMemo(
     () =>
       isSnapshotDirty(
         initialRecordSnap,
         {
           date: bizDate,
-          voucherNo: bizVoucherNo,
-          particulars: bizParticulars,
-          paymentMode: bizPaymentMode,
-          status: bizStatus,
           revenue: bizRevenue,
           cost: bizCost,
           expenses: bizExpenses,
+          production: bizProduction,
           customFields,
           globalCustomValues,
+          newFieldName,
+          newFieldValue,
         },
-        { ignoreKeys: ['voucherNo'], numericKeys: ['revenue', 'cost', 'expenses'] }
+        { numericKeys: ['revenue', 'cost', 'expenses', 'production'] }
       ),
     [
       initialRecordSnap,
       bizDate,
-      bizVoucherNo,
-      bizParticulars,
-      bizPaymentMode,
-      bizStatus,
       bizRevenue,
       bizCost,
       bizExpenses,
+      bizProduction,
       customFields,
       globalCustomValues,
+      newFieldName,
+      newFieldValue,
     ]
   );
 
@@ -217,79 +215,129 @@ export default function BusinessPage() {
   const selectBiz = (b: Business) => setSearchParams({ biz: b.id.toString() });
   const clearBiz = () => setSearchParams({});
 
+  // Global business columns (Input + Calculated Formula configs)
+  const normalizedCustomCols = useMemo(
+    () => normalizeCustomColumns(currentBiz?.custom_columns),
+    [currentBiz?.custom_columns]
+  );
+  const inputCustomCols = useMemo(
+    () => normalizedCustomCols.filter((c) => c.fieldType === 'input'),
+    [normalizedCustomCols]
+  );
+  const calculatedCustomCols = useMemo(
+    () => normalizedCustomCols.filter((c) => c.fieldType === 'calculated'),
+    [normalizedCustomCols]
+  );
+
   // Processed records
   const processedRecords = useMemo(() => {
+    const knownKeys = new Set<string>(Array.from(RESERVED_COLUMN_KEYS));
+    normalizedCustomCols.forEach((c) => {
+      knownKeys.add(c.dataKey);
+      knownKeys.add(c.name);
+    });
+
     let result = records.map((rec) => {
       const profit = rec.revenue - (rec.cost + rec.expenses);
       const margin = rec.revenue > 0 ? (profit / rec.revenue) * 100 : 0;
-      const voucher = rec.custom_data?.voucher_no || `VCH-${rec.id}`;
-      const particulars = rec.custom_data?.particulars || '';
-      const mode = rec.custom_data?.payment_mode || 'રોકડ (Cash)';
-      const status = rec.custom_data?.status || 'ચૂકવેલ';
+      const cData = rec.custom_data || {};
+      const rawProd = cData.production ?? cData.Production;
+      const parsedProd =
+        typeof rawProd === 'number' ? rawProd : parseFloat(String(rawProd ?? '0'));
+      const production = Number.isFinite(parsedProd) && parsedProd > 0 ? parsedProd : 0;
+      const profitPerProduction = production > 0 ? profit / production : null;
+
+      const evalCtx = {
+        revenue: rec.revenue,
+        cost: rec.cost,
+        expenses: rec.expenses,
+        production,
+        custom_data: cData,
+      };
+
+      // Extra details added via "3 · Extra Fields" (shown together in one column)
+      const adHocEntries: { key: string; value: string }[] = [];
+      // Combined list (configured custom columns + extra fields) for card chips & inspect drawer
+      const extraEntries: { key: string; value: string }[] = [];
+
+      normalizedCustomCols.forEach((col) => {
+        const val = evaluateCustomColumn(col, evalCtx, normalizedCustomCols);
+        const formatted = formatCustomColumnValue(val, col);
+        if (val !== null && formatted !== '–') {
+          extraEntries.push({ key: col.name, value: formatted });
+        }
+      });
+
+      Object.keys(cData).forEach((k) => {
+        if (
+          !knownKeys.has(k) &&
+          cData[k] !== undefined &&
+          cData[k] !== null &&
+          String(cData[k]).trim() !== ''
+        ) {
+          const pair = { key: k, value: String(cData[k]) };
+          adHocEntries.push(pair);
+          extraEntries.push(pair);
+        }
+      });
 
       return {
         ...rec,
         profit,
         margin,
-        voucher,
-        particulars,
-        mode,
-        status,
+        production,
+        profitPerProduction,
+        adHocEntries,
+        extraEntries,
       };
     });
 
-    const now = new Date();
-    if (periodFilter === '30days') {
-      const d30 = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
-      result = result.filter((r) => new Date(r.date) >= d30);
-    } else if (periodFilter === '6months') {
-      const m6 = new Date(now.getFullYear(), now.getMonth() - 6, 1);
-      result = result.filter((r) => new Date(r.date) >= m6);
-    } else if (periodFilter === 'fy_current') {
-      const startYear = now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1;
-      const fyStart = new Date(startYear, 3, 1);
-      result = result.filter((r) => new Date(r.date) >= fyStart);
-    } else if (periodFilter === 'fy_prev') {
-      const startYear = (now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1) - 1;
-      const fyStart = new Date(startYear, 3, 1);
-      const fyEnd = new Date(startYear + 1, 2, 31, 23, 59, 59);
-      result = result.filter((r) => {
-        const d = new Date(r.date);
-        return d >= fyStart && d <= fyEnd;
-      });
+    if (activeBounds) {
+      result = result.filter((r) => isDateWithinBounds(r.date, activeBounds));
     }
 
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase().trim();
       result = result.filter(
         (r) =>
-          r.voucher.toLowerCase().includes(q) ||
-          r.particulars.toLowerCase().includes(q) ||
-          r.mode.toLowerCase().includes(q) ||
-          r.status.toLowerCase().includes(q) ||
           r.date.includes(q) ||
           r.revenue.toString().includes(q) ||
-          r.cost.toString().includes(q)
+          r.cost.toString().includes(q) ||
+          r.expenses.toString().includes(q) ||
+          r.production.toString().includes(q) ||
+          r.extraEntries.some(
+            (ex) => ex.key.toLowerCase().includes(q) || ex.value.toLowerCase().includes(q)
+          )
       );
     }
 
     return result;
-  }, [records, periodFilter, searchQuery]);
+  }, [records, normalizedCustomCols, activeBounds, searchQuery]);
 
-  // Aggregate metrics (unchanged business math)
-  const totalRev = processedRecords.reduce((s, r) => s + r.revenue, 0);
-  const totalPurchases = processedRecords.reduce((s, r) => s + r.cost, 0);
-  const totalOperatingExp = processedRecords.reduce((s, r) => s + r.expenses, 0);
-  const grossProfit = totalRev - totalPurchases;
-  const grossMargin = totalRev > 0 ? (grossProfit / totalRev) * 100 : 0;
-  const netProfit = totalRev - (totalPurchases + totalOperatingExp);
-  const netMargin = totalRev > 0 ? (netProfit / totalRev) * 100 : 0;
-  const opexRatio = totalRev > 0 ? (totalOperatingExp / totalRev) * 100 : 0;
+  const hasAnyExtraDetails = useMemo(
+    () => processedRecords.some((r) => r.adHocEntries.length > 0),
+    [processedRecords]
+  );
+
+  // Aggregate metrics (exact integer-paise math matching table & footer)
+  const totalRevPaise = processedRecords.reduce((s, r) => s + toPaise(r.revenue), 0);
+  const totalPurchasesPaise = processedRecords.reduce((s, r) => s + toPaise(r.cost), 0);
+  const totalOperatingExpPaise = processedRecords.reduce((s, r) => s + toPaise(r.expenses), 0);
+  const totalPadtarPaise = totalPurchasesPaise + totalOperatingExpPaise;
+  const netProfitPaise = totalRevPaise - totalPadtarPaise;
+
+  const totalRev = totalRevPaise / 100;
+  const totalPurchases = totalPurchasesPaise / 100;
+  const totalOperatingExp = totalOperatingExpPaise / 100;
+  const totalPadtar = totalPadtarPaise / 100;
+  const totalProduction = processedRecords.reduce((s, r) => s + r.production, 0);
+  const grossProfit = (totalRevPaise - totalPurchasesPaise) / 100;
+  const padtarRatio = totalRevPaise > 0 ? (totalPadtarPaise / totalRevPaise) * 100 : 0;
+  const netProfit = netProfitPaise / 100;
+  const overallProfitPerProduction =
+    totalProduction > 0 ? Math.round(netProfitPaise / totalProduction) / 100 : null;
+  const netMargin = totalRevPaise > 0 ? (netProfitPaise / totalRevPaise) * 100 : 0;
   const avgMonthlyRev = processedRecords.length > 0 ? totalRev / processedRecords.length : 0;
-  const maxMonthRevRecord =
-    processedRecords.length > 0
-      ? [...processedRecords].sort((a, b) => b.revenue - a.revenue)[0]
-      : null;
 
   const totalInvested = investments
     .filter((i) => i.type === 'INVESTMENT')
@@ -298,7 +346,6 @@ export default function BusinessPage() {
     .filter((i) => i.type === 'WITHDRAWAL')
     .reduce((s, i) => s + i.amount, 0);
   const netCapitalInHand = totalInvested - totalWithdrawn;
-  const totalWorkingBalance = netCapitalInHand + netProfit;
 
   const partnerBreakdown = useMemo(() => {
     const map: Record<string, { invested: number; withdrawn: number }> = {};
@@ -325,129 +372,68 @@ export default function BusinessPage() {
   );
 
   // Handlers
-  const openAddBusinessDrawer = () => {
-    setBizName('');
-    setBizDesc('');
-    setBizManagerId('');
-    setBizError(null);
-    setInitialBizSnap({ name: '', desc: '', managerId: '' });
-    setShowBizDrawer(true);
-  };
-
-  const submitCreateBusiness = async () => {
-    if (!isAdmin) return;
-    if (!bizName.trim()) {
-      setBizError(t('requiredField'));
-      return;
-    }
-    setBizError(null);
-    try {
-      const created = await createBizMut.mutateAsync({
-        name: bizName.trim(),
-        description: bizDesc.trim() || undefined,
-        manager_id: bizManagerId ? parseInt(bizManagerId, 10) : undefined,
-      });
-      setBizName('');
-      setBizDesc('');
-      setBizManagerId('');
-      setInitialBizSnap(null);
-      setShowBizDrawer(false);
-      selectBiz(created);
-      showToast(`${created.name} ${t('savedLabel')}`);
-    } catch (err: any) {
-      const msg = formatApiError(err, t);
-      setBizError(msg);
-      showToast(msg, 'error', { retryLabel: t('retry'), onRetry: () => void submitCreateBusiness() });
-    }
-  };
-
-  const handleCreateBusiness = async (e: React.FormEvent) => {
-    e.preventDefault();
-    await submitCreateBusiness();
-  };
-
-  const requestCloseBizDrawer = () => {
-    if (isBizDirty && !createBizMut.isPending) {
-      setShowDiscardConfirm(() => () => {
-        setInitialBizSnap(null);
-        setBizError(null);
-        setShowBizDrawer(false);
-      });
-      return;
-    }
-    setInitialBizSnap(null);
-    setBizError(null);
-    setShowBizDrawer(false);
-  };
-
-  const handleConfirmDeleteBiz = async () => {
-    if (!confirmDeleteBiz) return;
-    const removedName = confirmDeleteBiz.name;
-    try {
-      await deleteBizMut.mutateAsync(confirmDeleteBiz.id);
-      if (selectedBizId === confirmDeleteBiz.id) clearBiz();
-      setConfirmDeleteBiz(null);
-      showToast(`${removedName} — ${t('delete')}`);
-    } catch (err: any) {
-      showToast(formatApiError(err, t), 'error');
-    }
-  };
-
   const handleOpenAddRecord = () => {
     const today = getIstTodayIso();
-    const vNo = `VCH-${Math.floor(1000 + Math.random() * 9000)}`;
     setEditingRecordId(null);
     setBizDate(today);
-    setBizVoucherNo(vNo);
-    setBizParticulars('');
-    setBizPaymentMode('રોકડ (Cash)');
-    setBizStatus('ચૂકવેલ');
     setBizRevenue('');
     setBizCost('');
     setBizExpenses('');
+    setBizProduction('');
     setCustomFields([]);
     setGlobalCustomValues({});
+    setNewFieldName('');
+    setNewFieldValue('');
     setInitialRecordSnap({
       date: today,
-      voucherNo: vNo,
-      particulars: '',
-      paymentMode: 'રોકડ (Cash)',
-      status: 'ચૂકવેલ',
       revenue: '',
       cost: '',
       expenses: '',
+      production: '',
       customFields: [],
       globalCustomValues: {},
+      newFieldName: '',
+      newFieldValue: '',
     });
     setRecordError(null);
     setShowRecordDrawer(true);
   };
 
+  // Auto-open Add Voucher drawer if navigated with ?biz=...&add=1
+  useEffect(() => {
+    if (addParam === '1' && currentBiz && canManage) {
+      handleOpenAddRecord();
+      setSearchParams({ biz: currentBiz.id.toString() }, { replace: true });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [addParam, currentBiz?.id, canManage]);
+
   const handleOpenEditRecord = (rec: BusinessRecord) => {
     const cData = rec.custom_data || {};
-    const vNo = cData.voucher_no || `VCH-${rec.id}`;
-    const part = cData.particulars || '';
-    const mode = cData.payment_mode || 'રોકડ (Cash)';
-    const st: 'ચૂકવેલ' | 'બાકી' = cData.status === 'બાકી' ? 'બાકી' : 'ચૂકવેલ';
     const revStr = rec.revenue ? rec.revenue.toString() : '';
     const costStr = rec.cost ? rec.cost.toString() : '';
     const expStr = rec.expenses ? rec.expenses.toString() : '';
+    const rawProd = cData.production ?? cData.Production;
+    const prodStr = rawProd !== undefined && rawProd !== null && Number(rawProd) > 0 ? String(rawProd) : '';
 
     const globals: Record<string, string> = {};
-    currentBiz?.custom_columns?.forEach((col) => {
-      if (cData[col] !== undefined) globals[col] = String(cData[col]);
+    const reserved = new Set<string>(Array.from(RESERVED_COLUMN_KEYS));
+    normalizedCustomCols.forEach((col) => {
+      reserved.add(col.dataKey);
+      reserved.add(col.name);
+      if (col.fieldType === 'input') {
+        const rawVal = cData[col.dataKey] ?? cData[col.name];
+        if (rawVal !== undefined && rawVal !== null) {
+          globals[col.dataKey] = String(rawVal);
+        }
+      }
     });
 
-    const reserved = new Set([
-      'voucher_no',
-      'particulars',
-      'payment_mode',
-      'status',
-      ...(currentBiz?.custom_columns || []),
-    ]);
     const extras: { key: string; value: string }[] = [];
     Object.keys(cData).forEach((k) => {
-      if (!reserved.has(k)) extras.push({ key: k, value: String(cData[k]) });
+      if (!reserved.has(k) && cData[k] !== undefined && cData[k] !== null && String(cData[k]).trim() !== '') {
+        extras.push({ key: k, value: String(cData[k]) });
+      }
     });
 
     setEditingRecordId(rec.id);
@@ -455,27 +441,34 @@ export default function BusinessPage() {
     setBizRevenue(revStr);
     setBizCost(costStr);
     setBizExpenses(expStr);
-    setBizVoucherNo(vNo);
-    setBizParticulars(part);
-    setBizPaymentMode(mode);
-    setBizStatus(st);
+    setBizProduction(prodStr);
     setGlobalCustomValues(globals);
     setCustomFields(extras);
+    setNewFieldName('');
+    setNewFieldValue('');
     setInitialRecordSnap({
       date: rec.date,
-      voucherNo: vNo,
-      particulars: part,
-      paymentMode: mode,
-      status: st,
       revenue: revStr,
       cost: costStr,
       expenses: expStr,
+      production: prodStr,
       customFields: extras,
       globalCustomValues: globals,
+      newFieldName: '',
+      newFieldValue: '',
     });
     setRecordError(null);
     setShowRecordDrawer(true);
   };
+
+  // Auto-open Add Voucher drawer if navigated with ?biz=...&add=1
+  useEffect(() => {
+    if (addParam === '1' && currentBiz && canManage) {
+      handleOpenAddRecord();
+      setSearchParams({ biz: currentBiz.id.toString() }, { replace: true });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [addParam, currentBiz?.id, canManage]);
 
   const handleSaveRecord = async (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -489,38 +482,58 @@ export default function BusinessPage() {
     const revPaise = toPaise(bizRevenue || '0');
     const costPaise = toPaise(bizCost || '0');
     const expPaise = toPaise(bizExpenses || '0');
-    if (revPaise === 0 && costPaise === 0 && expPaise === 0) {
+    const prodNum = parseFloat(bizProduction.replace(/,/g, '').trim() || '0');
+    const validProd = Number.isFinite(prodNum) && prodNum > 0 ? prodNum : 0;
+
+    if (revPaise === 0 && costPaise === 0 && expPaise === 0 && validProd <= 0) {
       setRecordError(t('amountInvalid'));
       return;
     }
+
+    // Validate Required Custom Input Columns
+    for (const col of inputCustomCols) {
+      const val = (globalCustomValues[col.dataKey] || '').trim();
+      if (col.required && !val) {
+        setRecordError(`${t('requiredFieldErrorPrefix')} ${col.name}`);
+        return;
+      }
+    }
     setRecordError(null);
 
-    const customDataObj: Record<string, any> = {
-      voucher_no: bizVoucherNo.trim() || `VCH-${Math.floor(1000 + Math.random() * 9000)}`,
-      particulars: bizParticulars.trim(),
-      payment_mode: bizPaymentMode,
-      status: bizStatus,
-    };
+    const customDataObj: Record<string, any> = {};
+    if (validProd > 0) {
+      customDataObj.production = validProd;
+    }
 
-    currentBiz.custom_columns?.forEach((col) => {
-      const val = globalCustomValues[col]?.trim();
+    inputCustomCols.forEach((col) => {
+      const val = (globalCustomValues[col.dataKey] || '').trim();
       if (val) {
-        const num = parseFloat(val);
-        customDataObj[col] = Number.isNaN(num) ? val : num;
+        if (col.inputKind === 'text') {
+          customDataObj[col.dataKey] = val;
+        } else {
+          const num = parseFloat(val.replace(/,/g, ''));
+          customDataObj[col.dataKey] = Number.isFinite(num) ? num : val;
+        }
       }
     });
-    customFields.forEach((f) => {
+
+    const combinedFields = [...customFields];
+    if (newFieldName.trim() && newFieldValue.trim()) {
+      combinedFields.push({ key: newFieldName.trim(), value: newFieldValue.trim() });
+    }
+    combinedFields.forEach((f) => {
       const k = f.key.trim();
-      if (k) {
-        const num = parseFloat(f.value);
-        customDataObj[k] = Number.isNaN(num) ? f.value : num;
+      const rawVal = f.value.trim();
+      if (k && rawVal) {
+        const num = parseFloat(rawVal);
+        customDataObj[k] = !Number.isNaN(num) && String(num) === rawVal ? num : rawVal;
       }
     });
 
     try {
-      const savedVNo = String(customDataObj.voucher_no);
       const netProfitPaise = revPaise - (costPaise + expPaise);
       await saveRecordMut.mutateAsync({
+        recordId: editingRecordId,
         business_id: currentBiz.id,
         date: bizDate,
         cost: costPaise / 100,
@@ -529,8 +542,10 @@ export default function BusinessPage() {
         custom_data: customDataObj,
       });
       setInitialRecordSnap(null);
+      setNewFieldName('');
+      setNewFieldValue('');
       setShowRecordDrawer(false);
-      showToast(`${savedVNo} ${t('savedLabel')} · ${formatPaiseINR(netProfitPaise, { showSign: true })}`);
+      showToast(`${formatDisplayDate(bizDate, language)} ${t('savedLabel')} · ${formatPaiseINR(netProfitPaise, { showSign: true })}`);
     } catch (err: any) {
       const msg = formatApiError(err, t);
       setRecordError(msg);
@@ -547,22 +562,22 @@ export default function BusinessPage() {
       setConfirmDeleteRecId(null);
       if (inspectRecord?.id === confirmDeleteRecId) setInspectRecord(null);
       showToast(
-        `${deletedProc?.voucher || t('colVoucher')} (${formatPaiseINR(toPaise(deletedProc?.revenue || deletedProc?.cost || deletedProc?.expenses || 0))}) — ${t('delete')}`,
+        `${deletedProc ? formatDisplayDate(deletedProc.date, language) : t('colDate')} (${formatPaiseINR(toPaise(deletedProc?.revenue || deletedProc?.cost || deletedProc?.expenses || 0))}) — ${t('delete')}`,
         'success',
         deletedBackup
           ? {
-              actionLabel: t('undo'),
-              onAction: async () => {
-                await saveRecordMut.mutateAsync({
-                  business_id: currentBiz.id,
-                  date: deletedBackup.date,
-                  cost: deletedBackup.cost,
-                  revenue: deletedBackup.revenue,
-                  expenses: deletedBackup.expenses,
-                  custom_data: deletedBackup.custom_data,
-                });
-              },
-            }
+            actionLabel: t('undo'),
+            onAction: async () => {
+              await saveRecordMut.mutateAsync({
+                business_id: currentBiz.id,
+                date: deletedBackup.date,
+                cost: deletedBackup.cost,
+                revenue: deletedBackup.revenue,
+                expenses: deletedBackup.expenses,
+                custom_data: deletedBackup.custom_data,
+              });
+            },
+          }
           : undefined
       );
     } catch (err: any) {
@@ -593,26 +608,6 @@ export default function BusinessPage() {
     setInitialInvSnap(null);
     setInvError(null);
     setShowInvDrawer(false);
-  };
-
-  const handleAddGlobalColumn = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!currentBiz || !newGlobalColumnName.trim()) return;
-    setColSaving(true);
-    try {
-      const updatedCols = [...(currentBiz.custom_columns || []), newGlobalColumnName.trim()];
-      const updatedBiz = await businessApi.updateColumns(currentBiz.id, updatedCols);
-      queryClient.setQueryData<Business[]>(queryKeys.businesses, (old) =>
-        (old || []).map((b) => (b.id === updatedBiz.id ? updatedBiz : b))
-      );
-      setShowAddColumnDrawer(false);
-      setNewGlobalColumnName('');
-      showToast(`${updatedCols[updatedCols.length - 1]} ✓`);
-    } catch {
-      showToast(t('errorRetry'), 'error');
-    } finally {
-      setColSaving(false);
-    }
   };
 
   const handleSaveInvestment = async (e?: React.FormEvent) => {
@@ -664,7 +659,7 @@ export default function BusinessPage() {
     }
   };
 
-  // Ledger table columns (8 essential default + optional columns)
+  // Ledger table columns (Date, Financials, Production, Profit Per Production, Net Profit, Custom Columns & Extra Fields)
   type ProcessedRec = (typeof processedRecords)[number];
   const ledgerColumns = useMemo<ColumnDef<ProcessedRec>[]>(() => {
     const cols: ColumnDef<ProcessedRec>[] = [
@@ -674,22 +669,6 @@ export default function BusinessPage() {
         sortValue: (r) => r.date,
         render: (r) => <span style={{ fontWeight: 600 }}>{formatDisplayDate(r.date, language)}</span>,
         footerRender: () => <span>{t('totalsRow')}</span>,
-      },
-      {
-        key: 'voucher',
-        header: t('colVoucher'),
-        sortValue: (r) => r.voucher,
-        render: (r) => <Badge tone="neutral">{r.voucher}</Badge>,
-      },
-      {
-        key: 'particulars',
-        header: t('colParticulars'),
-        sortValue: (r) => r.particulars,
-        render: (r) => (
-          <span style={{ color: 'var(--text-secondary)', maxWidth: 220, display: 'inline-block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-            {r.particulars || '—'}
-          </span>
-        ),
       },
       {
         key: 'revenue',
@@ -738,6 +717,56 @@ export default function BusinessPage() {
         ),
       },
       {
+        key: 'production',
+        header: t('colProduction'),
+        align: 'right',
+        sortValue: (r) => r.production,
+        render: (r) => (
+          <span className="amt-cell" style={{ fontWeight: 600 }}>
+            {r.production > 0 ? qtyFormatter.format(r.production) : '–'}
+          </span>
+        ),
+        footerRender: (rows) => {
+          const sumProd = rows.reduce((s, r) => s + r.production, 0);
+          return <span className="amt-cell">{sumProd > 0 ? qtyFormatter.format(sumProd) : '–'}</span>;
+        },
+      },
+      {
+        key: 'profitPerProduction',
+        header: t('colProfitPerProduction'),
+        align: 'right',
+        sortValue: (r) => r.profitPerProduction ?? -Infinity,
+        render: (r) => {
+          if (r.profitPerProduction === null) return <span className="type-caption">–</span>;
+          const pPaise = Math.round(r.profitPerProduction * 100);
+          return (
+            <span
+              className="amt-cell"
+              style={{
+                fontWeight: 700,
+                color: pPaise >= 0 ? 'var(--income)' : 'var(--expense)',
+              }}
+            >
+              {formatPaiseINR(pPaise, { showSign: true })}
+            </span>
+          );
+        },
+        footerRender: (rows) => {
+          const sumProd = rows.reduce((s, r) => s + r.production, 0);
+          if (sumProd <= 0) return <span className="type-caption">–</span>;
+          const sumProfitPaise = rows.reduce((s, r) => s + toPaise(r.profit), 0);
+          const avgPerProdPaise = Math.round(sumProfitPaise / sumProd);
+          return (
+            <span
+              className="amt-cell"
+              style={{ color: avgPerProdPaise >= 0 ? 'var(--income)' : 'var(--expense)' }}
+            >
+              {formatPaiseINR(avgPerProdPaise, { showSign: true })}
+            </span>
+          );
+        },
+      },
+      {
         key: 'profit',
         header: t('colNetProfit'),
         align: 'right',
@@ -759,67 +788,139 @@ export default function BusinessPage() {
           );
         },
       },
-      {
-        key: 'mode',
-        header: t('colMode'),
-        defaultHidden: true,
-        render: (r) => <span className="type-caption">{r.mode}</span>,
-      },
-      ...(currentBiz?.custom_columns || []).map(
+      ...normalizedCustomCols.map(
         (col): ColumnDef<ProcessedRec> => ({
-          key: `custom-${col}`,
-          header: col,
-          align: 'right',
-          defaultHidden: true,
-          render: (r) => (
-            <span className="tabular-nums">
-              {r.custom_data?.[col] !== undefined ? String(r.custom_data[col]) : '—'}
-            </span>
-          ),
+          key: `custom-${col.id}`,
+          header: col.name,
+          align: col.fieldType === 'input' && col.inputKind === 'text' ? 'left' : 'right',
+          sortValue: (r) => {
+            const val = evaluateCustomColumn(col, r, normalizedCustomCols);
+            if (val === null) return -Infinity;
+            return val;
+          },
+          render: (r) => {
+            const val = evaluateCustomColumn(col, r, normalizedCustomCols);
+            const formatted = formatCustomColumnValue(val, col);
+            if (formatted === '–') return <span className="type-caption">–</span>;
+            const isCalc = col.fieldType === 'calculated';
+            const numVal = typeof val === 'number' ? val : 0;
+            return (
+              <span
+                className={col.inputKind === 'text' ? '' : 'amt-cell'}
+                style={{
+                  fontWeight: isCalc ? 700 : 500,
+                  color:
+                    isCalc && col.resultFormat !== 'number'
+                      ? numVal >= 0
+                        ? 'var(--income)'
+                        : 'var(--expense)'
+                      : 'var(--text-primary)',
+                }}
+              >
+                {formatted}
+              </span>
+            );
+          },
+          footerRender: (rows) => {
+            const total = evaluateCustomColumnFooter(col, rows, normalizedCustomCols);
+            if (total === null) return null;
+            return (
+              <span
+                className="amt-cell"
+                style={{
+                  color:
+                    col.fieldType === 'calculated' && col.resultFormat !== 'number'
+                      ? total >= 0
+                        ? 'var(--income)'
+                        : 'var(--expense)'
+                      : 'var(--text-primary)',
+                }}
+              >
+                {formatCustomColumnValue(total, col)}
+              </span>
+            );
+          },
         })
       ),
+      ...(hasAnyExtraDetails
+        ? [
+          {
+            key: 'extraDetails',
+            header: t('extraFieldsTitle'),
+            sortValue: (r: ProcessedRec) =>
+              r.adHocEntries.map((ex) => `${ex.key}: ${ex.value}`).join(', '),
+            render: (r: ProcessedRec) =>
+              r.adHocEntries.length === 0 ? (
+                <span className="type-caption">–</span>
+              ) : (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, maxWidth: 320 }}>
+                  {r.adHocEntries.map((ex, i) => (
+                    <Badge key={`${ex.key}-${i}`} tone="neutral">
+                      <span style={{ opacity: 0.72 }}>{ex.key}:</span>&nbsp;
+                      <strong>{ex.value}</strong>
+                    </Badge>
+                  ))}
+                </div>
+              ),
+          } satisfies ColumnDef<ProcessedRec>,
+        ]
+        : []),
       {
-        key: 'status',
-        header: t('colStatus'),
-        sortValue: (r) => r.status,
-        render: (r) => {
-          const verified = r.status === 'ચૂકવેલ';
-          return (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              <Badge tone={verified ? 'income' : 'liability'}>
-                {verified ? <CheckCircle2 size={12} /> : <Clock size={12} />}
-                {verified ? t('statusPaid') : t('statusPending')}
-              </Badge>
-              {canManage && (
-                <DropdownMenu
-                  items={[
-                    {
-                      label: t('edit'),
-                      icon: <Edit3 size={14} />,
-                      onClick: () => handleOpenEditRecord(r),
-                    },
-                    {
-                      label: t('delete'),
-                      icon: <Trash2 size={14} />,
-                      danger: true,
-                      onClick: () => setConfirmDeleteRecId(r.id),
-                    },
-                  ]}
-                />
-              )}
-            </div>
-          );
-        },
+        key: 'actions',
+        header: '',
+        align: 'right',
+        width: 56,
+        render: (r) =>
+          canManage ? (
+            <DropdownMenu
+              items={[
+                {
+                  label: t('edit'),
+                  icon: <Edit3 size={14} />,
+                  onClick: () => handleOpenEditRecord(r),
+                },
+                {
+                  label: t('delete'),
+                  icon: <Trash2 size={14} />,
+                  danger: true,
+                  onClick: () => setConfirmDeleteRecId(r.id),
+                },
+              ]}
+            />
+          ) : null,
       },
     ];
     return cols;
-  }, [t, language, currentBiz?.custom_columns, canManage]);
+  }, [t, language, normalizedCustomCols, hasAnyExtraDetails, canManage]);
 
   const modalRevNum = parseFloat(bizRevenue) || 0;
   const modalCostNum = parseFloat(bizCost) || 0;
   const modalExpNum = parseFloat(bizExpenses) || 0;
+  const modalProdNum = parseFloat(bizProduction.replace(/,/g, '').trim()) || 0;
   const modalNetProfit = modalRevNum - (modalCostNum + modalExpNum);
   const modalMargin = modalRevNum > 0 ? ((modalNetProfit / modalRevNum) * 100).toFixed(1) : '0.0';
+  const modalProfitPerProd = modalProdNum > 0 ? modalNetProfit / modalProdNum : null;
+
+  const modalEvalCtx = useMemo(() => {
+    const customObj: Record<string, unknown> = {};
+    inputCustomCols.forEach((col) => {
+      const raw = (globalCustomValues[col.dataKey] || '').trim();
+      if (raw) {
+        if (col.inputKind === 'text') customObj[col.dataKey] = raw;
+        else {
+          const n = parseFloat(raw.replace(/,/g, ''));
+          customObj[col.dataKey] = Number.isFinite(n) ? n : raw;
+        }
+      }
+    });
+    return {
+      revenue: modalRevNum,
+      cost: modalCostNum,
+      expenses: modalExpNum,
+      production: modalProdNum,
+      custom_data: customObj,
+    };
+  }, [modalRevNum, modalCostNum, modalExpNum, modalProdNum, inputCustomCols, globalCustomValues]);
 
   if (businessesQ.isLoading) {
     return <PageSkeleton cards={3} rows={4} />;
@@ -834,21 +935,11 @@ export default function BusinessPage() {
             <h1 className="type-h1">{t('businessPortalTitle')}</h1>
             <p className="type-caption">{t('businessPortalSubtitle')}</p>
           </div>
-          {isAdmin && (
-            <Button variant="primary" leftIcon={<Plus size={16} />} onClick={openAddBusinessDrawer}>
-              {t('addBusiness')}
-            </Button>
-          )}
         </div>
 
         {businesses.length === 0 ? (
           <div className="mh-card">
-            <EmptyState
-              icon={Briefcase}
-              message={t('noResults')}
-              actionLabel={isAdmin ? t('addBusiness') : undefined}
-              onAction={isAdmin ? openAddBusinessDrawer : undefined}
-            />
+            <EmptyState icon={Briefcase} message={t('noResults')} />
           </div>
         ) : (
           <div
@@ -898,23 +989,6 @@ export default function BusinessPage() {
 
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                         {isMgr && <Badge tone="gold">{t('operator')}</Badge>}
-                        {(isAdmin || isMgr) && (
-                          <DropdownMenu
-                            items={[
-                              {
-                                label: t('openLedger'),
-                                icon: <ChevronRight size={14} />,
-                                onClick: () => selectBiz(biz),
-                              },
-                              {
-                                label: t('delete'),
-                                icon: <Trash2 size={14} />,
-                                danger: true,
-                                onClick: () => setConfirmDeleteBiz(biz),
-                              },
-                            ]}
-                          />
-                        )}
                       </div>
                     </div>
 
@@ -952,95 +1026,6 @@ export default function BusinessPage() {
             })}
           </div>
         )}
-
-        {/* Add Business Drawer */}
-        <Drawer
-          open={showBizDrawer}
-          onClose={requestCloseBizDrawer}
-          title={t('addBusiness')}
-          maxWidth={480}
-          footer={
-            <>
-              <Button variant="secondary" onClick={requestCloseBizDrawer}>
-                {t('cancel')}
-              </Button>
-              <Button
-                type="button"
-                variant="primary"
-                loading={createBizMut.isPending}
-                onClick={() => void submitCreateBusiness()}
-              >
-                {t('save')}
-              </Button>
-            </>
-          }
-        >
-          <form
-            onSubmit={handleCreateBusiness}
-            onKeyDown={(e) => {
-              if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-                e.preventDefault();
-                void submitCreateBusiness();
-              }
-            }}
-            style={{ display: 'flex', flexDirection: 'column', gap: 16 }}
-          >
-            {bizError && <InlineBanner tone="error" message={bizError} />}
-            <div className="form-section-title">{t('basicInfo')}</div>
-            <Input
-              large
-              label={t('navBusiness')}
-              value={bizName}
-              onChange={(e) => setBizName(e.target.value)}
-              placeholder="e.g. Keyur Gems"
-              required
-            />
-            <Input
-              large
-              label={t('particulars')}
-              value={bizDesc}
-              onChange={(e) => setBizDesc(e.target.value)}
-              placeholder="Business type / description"
-            />
-            <Select
-              large
-              label={t('operator')}
-              value={bizManagerId}
-              onChange={(e) => setBizManagerId(e.target.value)}
-            >
-              <option value="">{t('allMembers')}</option>
-              {allUsers.map((u) => (
-                <option key={u.id} value={u.id}>
-                  {u.username}
-                </option>
-              ))}
-            </Select>
-          </form>
-        </Drawer>
-
-        <ConfirmDialog
-          open={Boolean(confirmDeleteBiz)}
-          onClose={() => setConfirmDeleteBiz(null)}
-          onConfirm={handleConfirmDeleteBiz}
-          title={`${t('delete')} · ${confirmDeleteBiz?.name || ''}`}
-          description={`${t('deleteEntryDescPrefix')} "${confirmDeleteBiz?.name || ''}"? ${t('deleteBusinessConfirm')}`}
-          confirmLabel={t('delete')}
-          cancelLabel={t('cancel')}
-          loading={deleteBizMut.isPending}
-        />
-
-        <ConfirmDialog
-          open={Boolean(showDiscardConfirm)}
-          onClose={() => setShowDiscardConfirm(null)}
-          onConfirm={() => {
-            showDiscardConfirm?.();
-            setShowDiscardConfirm(null);
-          }}
-          title={t('discardTitle')}
-          description={t('discardDesc')}
-          confirmLabel={t('discardConfirm')}
-          cancelLabel={t('keepEditing')}
-        />
       </div>
     );
   }
@@ -1112,29 +1097,23 @@ export default function BusinessPage() {
         <PageSkeleton cards={5} rows={6} />
       ) : (
         <>
-          {/* 5 Equal KPI Tiles */}
+          {/* 5 Equal KPI Tiles (Ordered by Priority: Sales -> Padtar -> Net Profit -> Production -> Profit/Production) */}
           <div className="kpi-grid-5">
             <KpiTile
-              label={t('monthlySales')}
+              label={t('colSales')}
               value={totalRev}
               deltaLabel={`${processedRecords.length}`}
               deltaTone="income"
+              valueColor="var(--income)"
               sparkline={sparklineSales}
               subtext={`${t('avgPerVoucher')}: ${formatINR(avgMonthlyRev)}`}
             />
             <KpiTile
-              label={t('purchasesCogs')}
-              value={totalPurchases}
-              deltaLabel={`${grossMargin.toFixed(1)}%`}
-              deltaTone="neutral"
-              subtext={`${t('grossProfit')}: ${formatINR(grossProfit)}`}
-            />
-            <KpiTile
-              label={t('operatingExpense')}
-              value={totalOperatingExp}
-              deltaLabel={`${opexRatio.toFixed(1)}%`}
+              label={t('padtarLabel')}
+              value={totalPadtar}
+              deltaLabel={`${padtarRatio.toFixed(1)}%`}
               deltaTone="expense"
-              subtext={`${t('operatingExpense')} ratio`}
+              subtext={`${t('colPurchase')}: ${formatINR(totalPurchases)} · ${t('colExpense')}: ${formatINR(totalOperatingExp)}`}
             />
             <KpiTile
               label={t('netProfit')}
@@ -1144,13 +1123,46 @@ export default function BusinessPage() {
               deltaTone={netProfit >= 0 ? 'income' : 'expense'}
               valueColor={netProfit >= 0 ? 'var(--income)' : 'var(--expense)'}
               sparkline={sparklineProfit}
+              subtext={formatINR(netProfit, { showSign: true })}
             />
             <KpiTile
-              label={t('workingCapital')}
-              value={totalWorkingBalance}
-              deltaLabel={t('netCapital')}
+              label={t('colProduction')}
+              value={totalProduction}
+              isCurrency={false}
+              displayOverride={totalProduction > 0 ? undefined : '–'}
+              deltaLabel={
+                processedRecords.filter((r) => r.production > 0).length > 0
+                  ? `${processedRecords.filter((r) => r.production > 0).length}`
+                  : undefined
+              }
               deltaTone="asset"
-              subtext={`${formatINR(totalInvested)} · ${formatINR(totalWithdrawn)}`}
+              subtext={
+                totalProduction > 0
+                  ? `${t('colProduction')}: ${qtyFormatter.format(totalProduction)}`
+                  : '—'
+              }
+            />
+            <KpiTile
+              label={t('colProfitPerProduction')}
+              value={overallProfitPerProduction ?? 0}
+              compact={false}
+              showSign
+              displayOverride={overallProfitPerProduction === null ? '–' : undefined}
+              deltaTone={
+                overallProfitPerProduction === null
+                  ? 'neutral'
+                  : overallProfitPerProduction >= 0
+                    ? 'income'
+                    : 'expense'
+              }
+              valueColor={
+                overallProfitPerProduction === null
+                  ? undefined
+                  : overallProfitPerProduction >= 0
+                    ? 'var(--income)'
+                    : 'var(--expense)'
+              }
+              subtext={`${t('netProfit')} ÷ ${t('colProduction')}`}
             />
           </div>
 
@@ -1163,7 +1175,6 @@ export default function BusinessPage() {
                 { value: 'ledger', label: t('tabLedger'), icon: <BookOpen size={15} /> },
                 { value: 'pl_statement', label: t('tabPL'), icon: <TrendingUp size={15} /> },
                 { value: 'capital', label: t('tabCapital'), icon: <Coins size={15} /> },
-                { value: 'ratios', label: t('tabAudit'), icon: <Calculator size={15} /> },
               ]}
             />
           </div>
@@ -1181,15 +1192,19 @@ export default function BusinessPage() {
                       leftIcon={<Search size={15} />}
                     />
                   </div>
-                  <div style={{ minWidth: 160 }}>
-                    <Select value={periodFilter} onChange={(e) => setPeriodFilter(e.target.value as any)}>
-                      <option value="all">{t('periodAll')}</option>
-                      <option value="30days">{t('period30d')}</option>
-                      <option value="6months">{t('period6m')}</option>
-                      <option value="fy_current">{t('periodFyCur')}</option>
-                      <option value="fy_prev">{t('periodFyPrev')}</option>
-                    </Select>
-                  </div>
+                  <PeriodFilterControl
+                    selection={periodFilter}
+                    customStart={filterStartDate}
+                    customEnd={filterEndDate}
+                    onSelectionChange={setPeriodFilter}
+                    onCustomStartChange={setFilterStartDate}
+                    onCustomEndChange={setFilterEndDate}
+                    financialYears={latestFourFys}
+                    allLabel={t('periodAll')}
+                    byDateLabel={t('periodByDate')}
+                    fromLabel={t('fyStartLabel')}
+                    toLabel={t('fyEndLabel')}
+                  />
                 </div>
 
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -1227,16 +1242,32 @@ export default function BusinessPage() {
                   onExport={() =>
                     exportToCSV(
                       `${currentBiz.name}-ledger.csv`,
-                      [t('colDate'), t('colVoucher'), t('colParticulars'), t('colSales'), t('colPurchase'), t('colExpense'), t('colNetProfit'), t('colStatus')],
+                      [
+                        t('colDate'),
+                        t('colSales'),
+                        t('colPurchase'),
+                        t('colExpense'),
+                        t('colProduction'),
+                        t('colProfitPerProduction'),
+                        t('colNetProfit'),
+                        ...normalizedCustomCols.map((c) => c.name),
+                        ...(hasAnyExtraDetails ? [t('extraFieldsTitle')] : []),
+                      ],
                       processedRecords.map((r) => [
                         r.date,
-                        r.voucher,
-                        r.particulars,
                         r.revenue,
                         r.cost,
                         r.expenses,
+                        r.production || '',
+                        r.profitPerProduction !== null ? Number(r.profitPerProduction.toFixed(2)) : '',
                         r.profit,
-                        r.status,
+                        ...normalizedCustomCols.map((col) => {
+                          const v = evaluateCustomColumn(col, r, normalizedCustomCols);
+                          return v !== null ? v : '';
+                        }),
+                        ...(hasAnyExtraDetails
+                          ? [r.adHocEntries.map((ex) => `${ex.key}: ${ex.value}`).join(' | ')]
+                          : []),
                       ])
                     )
                   }
@@ -1267,21 +1298,20 @@ export default function BusinessPage() {
                         <VoucherCard
                           key={r.id}
                           date={r.date}
-                          voucherNo={r.voucher}
-                          particulars={r.particulars}
                           sales={r.revenue}
                           purchase={r.cost}
                           expense={r.expenses}
+                          production={r.production}
+                          profitPerProduction={r.profitPerProduction}
                           netProfit={r.profit}
                           marginPct={r.margin}
-                          status={r.status}
-                          paymentMode={r.mode}
+                          extraFields={r.extraEntries}
                           salesLabel={t('colSales')}
                           purchaseLabel={t('colPurchase')}
                           expenseLabel={t('colExpense')}
+                          productionLabel={t('colProduction')}
+                          profitPerProductionLabel={t('colProfitPerProduction')}
                           netLabel={t('colNetProfit')}
-                          verifiedLabel={t('statusPaid')}
-                          pendingLabel={t('statusPending')}
                           canManage={canManage}
                           editLabel={t('edit')}
                           deleteLabel={t('delete')}
@@ -1307,10 +1337,26 @@ export default function BusinessPage() {
                       }}
                     >
                       <span style={{ fontWeight: 700 }}>{t('totalsRow')} ({processedRecords.length})</span>
-                      <div style={{ display: 'flex', gap: 18, flexWrap: 'wrap' }} className="tabular-nums">
+                      <div style={{ display: 'flex', gap: 18, flexWrap: 'wrap', alignItems: 'center' }} className="tabular-nums">
                         <span className="text-credit" style={{ fontWeight: 700 }}>{formatINR(totalRev)}</span>
                         <span style={{ fontWeight: 600 }}>{formatINR(totalPurchases)}</span>
                         <span className="text-debit" style={{ fontWeight: 600 }}>{formatINR(totalOperatingExp)}</span>
+                        {totalProduction > 0 && (
+                          <span className="type-caption" style={{ fontWeight: 700, color: 'var(--text-primary)' }}>
+                            {t('colProduction')}: {qtyFormatter.format(totalProduction)}
+                          </span>
+                        )}
+                        {overallProfitPerProduction !== null && (
+                          <span
+                            style={{
+                              fontWeight: 700,
+                              color: overallProfitPerProduction >= 0 ? 'var(--income)' : 'var(--expense)',
+                            }}
+                          >
+                            {t('colProfitPerProduction')}:{' '}
+                            {formatPaiseINR(toPaise(overallProfitPerProduction), { showSign: true })}
+                          </span>
+                        )}
                         <span style={{ fontWeight: 800, color: netProfit >= 0 ? 'var(--income)' : 'var(--expense)' }}>
                           {formatINR(netProfit, { showSign: true })}
                         </span>
@@ -1445,29 +1491,14 @@ export default function BusinessPage() {
               />
             </div>
           )}
-
-          {/* TAB 4: AUDIT TRAIL & RATIOS */}
-          {activeTab === 'ratios' && (
-            <div className="kpi-grid-4">
-              <KpiTile label={`${t('netProfit')} ${t('margin')}`} value={netMargin} isCurrency={false} subtext={`${netMargin.toFixed(2)}%`} />
-              <KpiTile label={`${t('grossProfit')} ${t('margin')}`} value={grossMargin} isCurrency={false} subtext={`${grossMargin.toFixed(2)}%`} />
-              <KpiTile label={t('avgPerVoucher')} value={avgMonthlyRev} subtext={`${processedRecords.length} ${t('entries')}`} />
-              <KpiTile
-                label={t('monthlySales')}
-                value={maxMonthRevRecord?.revenue || 0}
-                subtext={maxMonthRevRecord ? formatDisplayDate(maxMonthRevRecord.date, language) : '—'}
-              />
-            </div>
-          )}
         </>
       )}
 
-      {/* Inspect Voucher Drawer */}
+      {/* Inspect Entry Drawer */}
       <Drawer
         open={Boolean(inspectRecord)}
         onClose={() => setInspectRecord(null)}
-        title={inspectRecord ? `${inspectRecord.voucher} · ${currentBiz.name}` : ''}
-        subtitle={inspectRecord ? formatDisplayDate(inspectRecord.date, language) : ''}
+        title={inspectRecord ? `${formatDisplayDate(inspectRecord.date, language)} · ${currentBiz.name}` : ''}
         footer={
           canManage && inspectRecord ? (
             <>
@@ -1492,7 +1523,7 @@ export default function BusinessPage() {
       >
         {inspectRecord && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-            <div className="mh-card" style={{ padding: 16, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+            <div className="mh-card" style={{ padding: 16, display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 14 }}>
               <div>
                 <div className="type-caption">{t('colSales')}</div>
                 <div className="tabular-nums text-credit" style={{ fontWeight: 700, fontSize: '1.1rem' }}>
@@ -1517,29 +1548,50 @@ export default function BusinessPage() {
                   {formatINR(inspectRecord.profit, { showSign: true })} ({inspectRecord.margin.toFixed(1)}%)
                 </div>
               </div>
-            </div>
-
-            <div className="mh-card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                <span className="type-caption">{t('colMode')}</span>
-                <span style={{ fontWeight: 600 }}>{inspectRecord.mode}</span>
-              </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                <span className="type-caption">{t('colStatus')}</span>
-                <Badge tone={inspectRecord.status === 'ચૂકવેલ' ? 'income' : 'liability'}>
-                  {inspectRecord.status === 'ચૂકવેલ' ? t('statusPaid') : t('statusPending')}
-                </Badge>
+              <div>
+                <div className="type-caption">{t('colProduction')}</div>
+                <div className="tabular-nums" style={{ fontWeight: 700, fontSize: '1.05rem' }}>
+                  {inspectRecord.production > 0 ? qtyFormatter.format(inspectRecord.production) : '–'}
+                </div>
               </div>
               <div>
-                <div className="type-caption">{t('colParticulars')}</div>
-                <div style={{ marginTop: 4 }}>{inspectRecord.particulars || '—'}</div>
+                <div className="type-caption">{t('colProfitPerProduction')}</div>
+                <div
+                  className="tabular-nums"
+                  style={{
+                    fontWeight: 700,
+                    fontSize: '1.05rem',
+                    color:
+                      inspectRecord.profitPerProduction === null
+                        ? 'var(--text-muted)'
+                        : inspectRecord.profitPerProduction >= 0
+                          ? 'var(--income)'
+                          : 'var(--expense)',
+                  }}
+                >
+                  {inspectRecord.profitPerProduction !== null
+                    ? formatPaiseINR(toPaise(inspectRecord.profitPerProduction), { showSign: true })
+                    : '–'}
+                </div>
               </div>
             </div>
+
+            {inspectRecord.extraEntries.length > 0 && (
+              <div className="mh-card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div className="type-overline">{t('extraFieldsTitle')}</div>
+                {inspectRecord.extraEntries.map((ex) => (
+                  <div key={ex.key} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+                    <span className="type-caption">{ex.key}</span>
+                    <span className="tabular-nums" style={{ fontWeight: 600 }}>{ex.value}</span>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
       </Drawer>
 
-      {/* Add / Edit Voucher Drawer */}
+      {/* Add / Edit Entry Drawer */}
       <Drawer
         open={showRecordDrawer}
         onClose={() => {
@@ -1553,7 +1605,11 @@ export default function BusinessPage() {
             setShowRecordDrawer(false);
           }
         }}
-        title={editingRecordId ? `${t('edit')} · ${bizVoucherNo}` : `${t('voucherEntry')} · ${currentBiz.name}`}
+        title={
+          editingRecordId
+            ? `${t('edit')} · ${formatDisplayDate(bizDate, language)}`
+            : `${t('voucherEntry')} · ${currentBiz.name}`
+        }
         maxWidth={640}
         footer={
           <>
@@ -1597,44 +1653,23 @@ export default function BusinessPage() {
         >
           {recordError && <InlineBanner tone="error" message={recordError} />}
 
-          {/* Section 1: Date & Voucher */}
+          {/* Section 1: Date */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <div className="type-overline">1 · {t('colDate')} & {t('colVoucher')}</div>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
-              <DatePickerWithPresets
-                label={t('colDate')}
-                value={bizDate}
-                onChange={(v) => setBizDate(v)}
-                todayLabel={t('today')}
-                yesterdayLabel={t('yesterday')}
-                required
-              />
-              <Input
-                large
-                label={t('colVoucher')}
-                value={bizVoucherNo}
-                readOnly
-                style={{ opacity: 0.78, cursor: 'default' }}
-              />
-            </div>
-
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              <label className="mh-label">{t('colStatus')}</label>
-              <SegmentedTabs
-                value={bizStatus}
-                onChange={(v) => setBizStatus(v)}
-                options={[
-                  { value: 'ચૂકવેલ', label: t('statusPaid') },
-                  { value: 'બાકી', label: t('statusPending') },
-                ]}
-              />
-            </div>
+            <div className="type-overline">1 · {t('colDate')}</div>
+            <DatePickerWithPresets
+              label={t('colDate')}
+              value={bizDate}
+              onChange={(v) => setBizDate(v)}
+              todayLabel={t('today')}
+              yesterdayLabel={t('yesterday')}
+              required
+            />
           </div>
 
-          {/* Section 2: Amounts */}
+          {/* Section 2: Balance & Production */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12, paddingTop: 10, borderTop: '1px solid var(--border)' }}>
-            <div className="type-overline">2 · {t('balance')}</div>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 12 }}>
+            <div className="type-overline">2 · {t('balance')} & {t('colProduction')}</div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 12 }}>
               <AmountInput
                 label={t('colSales')}
                 value={bizRevenue}
@@ -1650,65 +1685,87 @@ export default function BusinessPage() {
                 value={bizExpenses}
                 onChangeValue={(v) => setBizExpenses(v)}
               />
+              <Input
+                large
+                label={t('colProduction')}
+                type="number"
+                step="any"
+                min="0"
+                inputMode="decimal"
+                placeholder="0"
+                value={bizProduction}
+                onChange={(e) => setBizProduction(e.target.value)}
+              />
             </div>
           </div>
 
-          {/* Section 3: Payment Mode & Particulars */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 12, paddingTop: 10, borderTop: '1px solid var(--border)' }}>
-            <div className="type-overline">3 · {t('colMode')} & {t('colParticulars')}</div>
-            <ChipSelector
-              label={t('colMode')}
-              value={bizPaymentMode}
-              onChange={(v) => setBizPaymentMode(v)}
-              options={[
-                { value: 'રોકડ (Cash)', label: 'Cash' },
-                { value: 'બેંક ટ્રાન્સફર (NEFT/RTGS)', label: 'Bank' },
-                { value: 'UPI / QR કોડ', label: 'UPI' },
-                { value: 'ચેક (Cheque)', label: 'Cheque' },
-                { value: 'ક્રેડિટ / ઉધાર', label: 'Credit' },
-              ]}
-            />
-            <Input
-              large
-              label={t('colParticulars')}
-              value={bizParticulars}
-              onChange={(e) => setBizParticulars(e.target.value)}
-              placeholder="..."
-            />
-          </div>
-
-          {currentBiz.custom_columns && currentBiz.custom_columns.length > 0 && (
+          {inputCustomCols.length > 0 && (
             <div className="mh-card" style={{ padding: 14, display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 10 }}>
-              {currentBiz.custom_columns.map((col) => (
+              {inputCustomCols.map((col) => (
                 <Input
-                  key={col}
+                  key={col.id}
                   large
-                  label={col}
-                  type="number"
-                  step="0.01"
-                  value={globalCustomValues[col] || ''}
-                  onChange={(e) => setGlobalCustomValues({ ...globalCustomValues, [col]: e.target.value })}
+                  label={`${col.name}${col.required ? ' *' : ''}`}
+                  type={col.inputKind === 'text' ? 'text' : 'number'}
+                  step={col.inputKind === 'text' ? undefined : 'any'}
+                  inputMode={col.inputKind === 'text' ? 'text' : 'decimal'}
+                  required={col.required}
+                  value={globalCustomValues[col.dataKey] || ''}
+                  onChange={(e) =>
+                    setGlobalCustomValues({ ...globalCustomValues, [col.dataKey]: e.target.value })
+                  }
                 />
               ))}
             </div>
           )}
 
-          {/* Extra fields */}
-          <div className="mh-card" style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
-            {customFields.map((f, idx) => (
-              <div key={idx} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.84rem' }}>
-                <span><strong>{f.key}:</strong> {f.value}</span>
-                <IconButton variant="ghost" label={t('delete')} onClick={() => setCustomFields((p) => p.filter((_, i) => i !== idx))}>
-                  <Trash2 size={14} />
-                </IconButton>
+          {/* Section 3: Extra fields */}
+          <div className="mh-card" style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div className="type-overline">3 · {t('extraFieldsTitle')}</div>
+            {customFields.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {customFields.map((f, idx) => (
+                  <div
+                    key={`${f.key}-${idx}`}
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      padding: '6px 10px',
+                      borderRadius: 'var(--radius-sm)',
+                      background: 'var(--bg-subtle)',
+                      fontSize: '0.84rem',
+                    }}
+                  >
+                    <span><strong>{f.key}:</strong> {f.value}</span>
+                    <IconButton
+                      variant="ghost"
+                      label={t('delete')}
+                      onClick={() => setCustomFields((p) => p.filter((_, i) => i !== idx))}
+                    >
+                      <Trash2 size={14} />
+                    </IconButton>
+                  </div>
+                ))}
               </div>
-            ))}
-            <div style={{ display: 'flex', gap: 8 }}>
-              <input className="mh-input" placeholder="Field" value={newFieldName} onChange={(e) => setNewFieldName(e.target.value)} />
-              <input className="mh-input" placeholder="Value" value={newFieldValue} onChange={(e) => setNewFieldValue(e.target.value)} />
+            )}
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <input
+                className="mh-input"
+                placeholder={t('fieldPlaceholder')}
+                value={newFieldName}
+                onChange={(e) => setNewFieldName(e.target.value)}
+              />
+              <input
+                className="mh-input"
+                placeholder={t('valuePlaceholder')}
+                value={newFieldValue}
+                onChange={(e) => setNewFieldValue(e.target.value)}
+              />
               <Button
                 variant="secondary"
                 size="sm"
+                aria-label="Add custom field"
                 onClick={() => {
                   if (!newFieldName.trim() || !newFieldValue.trim()) return;
                   setCustomFields((p) => [...p, { key: newFieldName.trim(), value: newFieldValue.trim() }]);
@@ -1721,21 +1778,91 @@ export default function BusinessPage() {
             </div>
           </div>
 
-          {/* Live Preview Strip */}
+          {/* Live Calculation Preview Strip (Net Profit + Profit Per Production) */}
           <div
             className="mh-card"
             style={{
               padding: '12px 16px',
               display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
+              flexDirection: 'column',
+              gap: 8,
               background: modalNetProfit >= 0 ? 'var(--income-tint)' : 'var(--expense-tint)',
             }}
           >
-            <span style={{ fontWeight: 600 }}>{t('colNetProfit')}</span>
-            <span className="amt-cell" style={{ fontWeight: 800, color: modalNetProfit >= 0 ? 'var(--income)' : 'var(--expense)' }}>
-              {formatPaiseINR(toPaise(modalNetProfit), { showSign: true })} · {t('margin')} {modalMargin}%
-            </span>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+              <span style={{ fontWeight: 600 }}>{t('colNetProfit')}</span>
+              <span className="amt-cell" style={{ fontWeight: 800, color: modalNetProfit >= 0 ? 'var(--income)' : 'var(--expense)' }}>
+                {formatPaiseINR(toPaise(modalNetProfit), { showSign: true })} · {t('margin')} {modalMargin}%
+              </span>
+            </div>
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 12,
+                paddingTop: 8,
+                borderTop: '1px solid var(--border)',
+              }}
+            >
+              <div>
+                <span style={{ fontWeight: 600, fontSize: '0.86rem' }}>{t('colProfitPerProduction')}</span>
+                <span className="type-caption" style={{ marginLeft: 6, fontSize: '0.72rem' }}>
+                  ({t('colNetProfit')} ÷ {t('colProduction')})
+                </span>
+              </div>
+              <span
+                className="amt-cell"
+                style={{
+                  fontWeight: 800,
+                  color:
+                    modalProfitPerProd === null
+                      ? 'var(--text-muted)'
+                      : modalProfitPerProd >= 0
+                        ? 'var(--income)'
+                        : 'var(--expense)',
+                }}
+              >
+                {modalProfitPerProd !== null
+                  ? formatPaiseINR(Math.round(modalProfitPerProd * 100), { showSign: true })
+                  : '–'}
+              </span>
+            </div>
+            {calculatedCustomCols.map((col) => {
+              const val = evaluateCustomColumn(col, modalEvalCtx, normalizedCustomCols);
+              const formatted = formatCustomColumnValue(val, col);
+              return (
+                <div
+                  key={col.id}
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 12,
+                    paddingTop: 8,
+                    borderTop: '1px solid var(--border)',
+                  }}
+                >
+                  <span style={{ fontWeight: 600, fontSize: '0.86rem' }}>{col.name}</span>
+                  <span
+                    className="amt-cell"
+                    style={{
+                      fontWeight: 800,
+                      color:
+                        val === null
+                          ? 'var(--text-muted)'
+                          : typeof val === 'number' && col.resultFormat !== 'number'
+                            ? val >= 0
+                              ? 'var(--income)'
+                              : 'var(--expense)'
+                            : 'var(--text-primary)',
+                    }}
+                  >
+                    {formatted}
+                  </span>
+                </div>
+              );
+            })}
           </div>
         </form>
       </Drawer>
@@ -1798,7 +1925,7 @@ export default function BusinessPage() {
             <span className="amt-cell" style={{ fontWeight: 700 }}>
               {formatPaiseINR(
                 toPaise(netCapitalInHand) +
-                  (invType === 'INVESTMENT' ? toPaise(invAmount || '0') : -toPaise(invAmount || '0')),
+                (invType === 'INVESTMENT' ? toPaise(invAmount || '0') : -toPaise(invAmount || '0')),
                 { showSign: true }
               )}
             </span>
@@ -1806,16 +1933,14 @@ export default function BusinessPage() {
         </form>
       </Drawer>
 
-      {/* Add Column Drawer */}
-      <Drawer open={showAddColumnDrawer} onClose={() => setShowAddColumnDrawer(false)} title={t('newColumn')} maxWidth={420}>
-        <form onSubmit={handleAddGlobalColumn} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-          <Input large label={t('newColumn')} value={newGlobalColumnName} onChange={(e) => setNewGlobalColumnName(e.target.value)} required />
-          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
-            <Button variant="secondary" onClick={() => setShowAddColumnDrawer(false)}>{t('cancel')}</Button>
-            <Button type="submit" variant="primary" loading={colSaving}>{t('save')}</Button>
-          </div>
-        </form>
-      </Drawer>
+      {/* Dynamic Columns & Formula Manager Drawer */}
+      <ManageColumnsDrawer
+        open={showAddColumnDrawer}
+        onClose={() => setShowAddColumnDrawer(false)}
+        business={currentBiz}
+        columns={normalizedCustomCols}
+        sampleRow={processedRecords[0] || null}
+      />
 
       <ConfirmDialog
         open={confirmDeleteRecId !== null}
@@ -1825,7 +1950,7 @@ export default function BusinessPage() {
         description={(() => {
           const rec = processedRecords.find((r) => r.id === confirmDeleteRecId);
           return rec
-            ? `${t('deleteEntryDescPrefix')} "${rec.voucher}" (${formatPaiseINR(toPaise(rec.revenue || rec.cost || rec.expenses))}, ${formatDisplayDate(rec.date, language)})? ${t('deleteIrreversibleNote')}`
+            ? `${t('deleteEntryDescPrefix')} "${formatDisplayDate(rec.date, language)}" (${formatPaiseINR(toPaise(rec.revenue || rec.cost || rec.expenses))})? ${t('deleteIrreversibleNote')}`
             : t('deleteIrreversibleNote');
         })()}
         confirmLabel={t('delete')}

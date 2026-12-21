@@ -48,6 +48,15 @@ export default function DashboardPage() {
   const summary = summaryQ.data;
   const recentTx = recentTxQ.data || [];
 
+  const firstAccessibleBusiness =
+    businesses.find((b) => !b.is_archived && (isAdmin || b.manager_id === user?.id)) || null;
+  const firstAccessibleMember =
+    members.find(
+      (m) => m.is_active !== false && (isAdmin || (m.allowed_user_ids || []).includes(user?.id as number))
+    ) || null;
+  const canUploadCsv = isAdmin || Boolean(user?.can_upload_csv);
+  const hasQuickActions = Boolean(firstAccessibleBusiness || firstAccessibleMember || canUploadCsv);
+
   const hour = new Date().getHours();
   const greeting =
     hour < 12 ? t('goodMorning') : hour < 17 ? t('goodAfternoon') : t('goodEvening');
@@ -193,36 +202,46 @@ export default function DashboardPage() {
         </div>
       </section>
 
-      {/* Quick Actions */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-        <span className="type-overline" style={{ marginRight: 4 }}>
-          {t('quickActions')}:
-        </span>
-        <Button
-          variant="primary"
-          size="sm"
-          leftIcon={<Plus size={15} />}
-          onClick={() => navigate('/dashboard/business')}
-        >
-          {t('addVoucher')}
-        </Button>
-        <Button
-          variant="secondary"
-          size="sm"
-          leftIcon={<Plus size={15} />}
-          onClick={() => navigate('/dashboard/expenses')}
-        >
-          {t('addExpense')}
-        </Button>
-        <Button
-          variant="secondary"
-          size="sm"
-          leftIcon={<Upload size={15} />}
-          onClick={() => navigate('/dashboard/consolidated')}
-        >
-          {t('uploadCsv')}
-        </Button>
-      </div>
+      {/* Quick Actions (only rendered for actions the user has access to) */}
+      {hasQuickActions && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <span className="type-overline" style={{ marginRight: 4 }}>
+            {t('quickActions')}:
+          </span>
+          {firstAccessibleBusiness && (
+            <Button
+              variant="primary"
+              size="sm"
+              leftIcon={<Plus size={15} />}
+              onMouseEnter={() => prefetchBusinessDetail(firstAccessibleBusiness.id)}
+              onClick={() => navigate(`/dashboard/business?biz=${firstAccessibleBusiness.id}&add=1`)}
+            >
+              {t('addVoucher')}
+            </Button>
+          )}
+          {firstAccessibleMember && (
+            <Button
+              variant={firstAccessibleBusiness ? 'secondary' : 'primary'}
+              size="sm"
+              leftIcon={<Plus size={15} />}
+              onMouseEnter={() => prefetchMemberExpenses(firstAccessibleMember.id)}
+              onClick={() => navigate(`/dashboard/expenses?member=${firstAccessibleMember.id}&add=1`)}
+            >
+              {t('addExpense')}
+            </Button>
+          )}
+          {canUploadCsv && (
+            <Button
+              variant={firstAccessibleBusiness || firstAccessibleMember ? 'secondary' : 'primary'}
+              size="sm"
+              leftIcon={<Upload size={15} />}
+              onClick={() => navigate('/dashboard/consolidated?upload=1')}
+            >
+              {t('uploadCsv')}
+            </Button>
+          )}
+        </div>
+      )}
 
       {/* Balanced Module Cards Grid */}
       <section>

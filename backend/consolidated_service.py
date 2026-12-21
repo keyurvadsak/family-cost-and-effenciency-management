@@ -1,5 +1,6 @@
 import csv
 import io
+import re
 import hashlib
 from datetime import datetime, date
 from typing import Dict, Any, List, Tuple, Set, Optional
@@ -13,10 +14,12 @@ _accounts_synced: bool = False
 
 
 def invalidate_consolidated_cache() -> None:
-    """Clear all cached consolidated trees, statements, and summaries."""
+    """Clear all cached consolidated trees, statements, summaries, and family sync feeds."""
     global _accounts_synced
     _accounts_synced = False
     consolidated_cache.invalidate()
+    from cache_utils import entity_cache
+    entity_cache.invalidate()
 
 
 def ensure_accounts_synced(db: Session) -> None:
@@ -525,24 +528,49 @@ def build_generic_statement_tree(
     return root_nodes
 
 
-def get_accounts_tree_data(db: Session) -> List[Dict[str, Any]]:
+def _parse_iso_date(val: Optional[str]) -> Optional[date]:
+    if not val or not val.strip():
+        return None
+    try:
+        return datetime.strptime(val.strip(), "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def get_accounts_tree_data(
+    db: Session,
+    start_date_str: Optional[str] = None,
+    end_date_str: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     """
     Dynamic Hierarchical Tree Builder for Chart of Accounts.
     Reads directly from database splits and models.ConsolidatedAccount.
     """
-    cached = consolidated_cache.get("accounts_tree")
+    cache_key = f"accounts_tree:{start_date_str or 'all'}:{end_date_str or 'all'}"
+    cached = consolidated_cache.get(cache_key)
     if cached is not None:
         return cached
 
     ensure_accounts_synced(db)
 
-    rows = db.query(
+    start_d = _parse_iso_date(start_date_str)
+    end_d = _parse_iso_date(end_date_str)
+
+    split_q = db.query(
         models.ConsolidatedSplit.account_name,
         func.sum(models.ConsolidatedSplit.amount).label('total'),
         func.count(models.ConsolidatedSplit.id).label('tx_count')
-    ).group_by(models.ConsolidatedSplit.account_name).all()
+    )
+    if start_d or end_d:
+        split_q = split_q.join(models.ConsolidatedTransaction)
+        if start_d:
+            split_q = split_q.filter(models.ConsolidatedTransaction.date >= start_d)
+        if end_d:
+            split_q = split_q.filter(models.ConsolidatedTransaction.date <= end_d)
 
-    amt_map = {name: float(total or 0.0) for name, total, _ in rows}
+    rows = split_q.group_by(models.ConsolidatedSplit.account_name).all()
+
+    amt_map = {name: round(float(total or 0.0), 2) for name, total, _ in rows}
     cnt_map = {name: int(cnt or 0) for name, _, cnt in rows}
     all_accs = db.query(models.ConsolidatedAccount).filter(models.ConsolidatedAccount.is_active == True).all()
 
@@ -569,7 +597,7 @@ def get_accounts_tree_data(db: Session) -> List[Dict[str, Any]]:
             'full_name': n['full_name'],
             'type': n['root_type'],
             'gujarati_name': n['gujarati_name'],
-            'balance': n['balance'],
+            'balance': round(n['balance'], 2),
             'tx_count': total_cnt,
             'has_children': n['has_children'],
             'children': children_fmt
@@ -577,40 +605,51 @@ def get_accounts_tree_data(db: Session) -> List[Dict[str, Any]]:
 
     formatted = [format_tree_node(r) for r in roots]
     formatted.sort(key=lambda r: (order_map.get(r['name'].upper(), 99), r['name'].upper()))
-    consolidated_cache.set("accounts_tree", formatted)
+    consolidated_cache.set(cache_key, formatted)
     return formatted
 
 
-def get_balance_sheet_data(db: Session, as_of_date_str: Optional[str] = None) -> Dict[str, Any]:
+def get_balance_sheet_data(
+    db: Session,
+    as_of_date_str: Optional[str] = None,
+    start_date_str: Optional[str] = None,
+    end_date_str: Optional[str] = None,
+) -> Dict[str, Any]:
     """
     100% Dynamic Multicolumn Balance Sheet calculation.
     Assets = Liabilities + Equity
     Uses models.ConsolidatedAccount to dynamically assemble any number of Asset,
     Liability, and Equity accounts with zero hardcoded names.
+    Supports both as-of-date cutoff and [start_date, end_date] period filtering.
     """
-    cache_key = f"balance_sheet:{as_of_date_str or 'default'}"
+    effective_end_str = end_date_str or as_of_date_str
+    cache_key = f"balance_sheet:{start_date_str or 'all'}:{effective_end_str or 'all'}"
     cached = consolidated_cache.get(cache_key)
     if cached is not None:
         return cached
 
     ensure_accounts_synced(db)
 
-    if as_of_date_str:
-        try:
-            as_of = datetime.strptime(as_of_date_str, "%Y-%m-%d").date()
-        except ValueError:
-            as_of = date(2026, 12, 31)
-    else:
-        as_of = date(2026, 12, 31)
+    start_d = _parse_iso_date(start_date_str)
+    end_d = _parse_iso_date(effective_end_str)
+    if start_date_str is None and end_date_str is None and as_of_date_str is None:
+        # Backward compatibility: default cutoff when no params supplied
+        end_d = date(2026, 12, 31)
 
-    splits = db.query(
+    split_q = db.query(
         models.ConsolidatedSplit.account_name,
         func.sum(models.ConsolidatedSplit.amount)
-    ).join(models.ConsolidatedTransaction).filter(
-        models.ConsolidatedTransaction.date <= as_of
-    ).group_by(models.ConsolidatedSplit.account_name).all()
+    )
+    if start_d or end_d:
+        split_q = split_q.join(models.ConsolidatedTransaction)
+        if start_d:
+            split_q = split_q.filter(models.ConsolidatedTransaction.date >= start_d)
+        if end_d:
+            split_q = split_q.filter(models.ConsolidatedTransaction.date <= end_d)
 
-    amt_map = {n: float(a or 0.0) for n, a in splits}
+    splits = split_q.group_by(models.ConsolidatedSplit.account_name).all()
+
+    amt_map = {n: round(float(a or 0.0), 2) for n, a in splits}
     all_accs = db.query(models.ConsolidatedAccount).filter(models.ConsolidatedAccount.is_active == True).all()
 
     # 1. Assets (All accounts marked ASSET, CASH, BANK)
@@ -643,10 +682,19 @@ def get_balance_sheet_data(db: Session, as_of_date_str: Optional[str] = None) ->
     total_liab_and_equity = round(total_liab + total_equity, 2)
 
     cap_acc = total_explicit_equity
+    if start_d and end_d:
+        formatted_span = f"{start_d.strftime('%d-%m-%Y')} → {end_d.strftime('%d-%m-%Y')}"
+        as_of_iso = end_d.strftime("%Y-%m-%d")
+    elif end_d:
+        formatted_span = end_d.strftime("%d-%m-%Y")
+        as_of_iso = end_d.strftime("%Y-%m-%d")
+    else:
+        formatted_span = "All Time"
+        as_of_iso = ""
 
     result = {
-        "as_of_date": as_of.strftime("%Y-%m-%d"),
-        "as_of_date_formatted": as_of.strftime("%d-%m-%Y"),
+        "as_of_date": as_of_iso,
+        "as_of_date_formatted": formatted_span,
         "assets": {
             "root_name": "ASSETS",
             "root_total": round(assets_group['balance'] if assets_group else total_asset, 2),
@@ -774,17 +822,21 @@ def get_account_statement_data(
     account_name: str,
     limit: Optional[int] = None,
     offset: int = 0,
-    search: Optional[str] = None
+    search: Optional[str] = None,
+    start_date_str: Optional[str] = None,
+    end_date_str: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Returns ledger statement for a single account in 2 DB queries (zero N+1).
-    Caches full statement in memory and supports optional search + pagination slicing.
+    Caches full statement in memory and supports optional search, date filter, + pagination slicing.
     """
-    base_cache_key = f"stmt_full:{account_name}"
+    base_cache_key = f"stmt_full:{account_name}:{start_date_str or 'all'}:{end_date_str or 'all'}"
     full_data = consolidated_cache.get(base_cache_key)
 
     if full_data is None:
         prefix = f"{account_name}:"
+        start_d = _parse_iso_date(start_date_str)
+        end_d = _parse_iso_date(end_date_str)
 
         # 1. Load all account metadata once into memory (1 query)
         all_accs = db.query(models.ConsolidatedAccount).all()
@@ -801,7 +853,7 @@ def get_account_statement_data(
 
         # 2. Fetch matching transactions + batch-load all splits via selectinload (2 queries total)
         # Ordered chronologically (oldest -> newest) so running balance progresses to closing balance.
-        txs = (
+        tx_q = (
             db.query(models.ConsolidatedTransaction)
             .options(selectinload(models.ConsolidatedTransaction.splits))
             .filter(
@@ -811,7 +863,14 @@ def get_account_statement_data(
                     models.ConsolidatedSplit.account_type.in_(allowed_types)
                 )
             )
-            .order_by(
+        )
+        if start_d:
+            tx_q = tx_q.filter(models.ConsolidatedTransaction.date >= start_d)
+        if end_d:
+            tx_q = tx_q.filter(models.ConsolidatedTransaction.date <= end_d)
+
+        txs = (
+            tx_q.order_by(
                 models.ConsolidatedTransaction.date.asc(),
                 models.ConsolidatedTransaction.id.asc()
             )
@@ -1056,3 +1115,205 @@ def update_account_metadata(
         "display_order": acc.display_order,
         "is_active": acc.is_active
     }
+
+
+def match_member_cashbook_expenses(
+    db: Session,
+    cashbook_accounts: List[str],
+    mention_keywords: List[str],
+) -> List[Dict[str, Any]]:
+    """
+    Scan consolidated Cashbook transactions matching any of the member's
+    configured keywords (case-insensitive token boundary, e.g. H.T, H.t)
+    within the selected Cashbook accounts (or all EXPENSES:* accounts).
+    """
+    clean_keywords: List[str] = []
+    seen_lower: Set[str] = set()
+    for raw in mention_keywords or []:
+        kw = (raw or "").strip()
+        if kw and kw.lower() not in seen_lower:
+            seen_lower.add(kw.lower())
+            clean_keywords.append(kw)
+
+    if not clean_keywords:
+        return []
+
+    patterns = [
+        (
+            kw,
+            re.compile(r"(?<![A-Za-z0-9])" + re.escape(kw) + r"(?![A-Za-z0-9])", re.IGNORECASE),
+        )
+        for kw in clean_keywords
+    ]
+
+    clean_accounts = [a.strip() for a in (cashbook_accounts or []) if a and a.strip()]
+    use_all_expenses = len(clean_accounts) == 0 or "ALL_EXPENSES" in clean_accounts
+
+    def is_target_account(acc_name: str, acc_type: str) -> bool:
+        if not acc_name:
+            return False
+        if use_all_expenses:
+            return (
+                acc_name == "EXPENSES"
+                or acc_name.startswith("EXPENSES:")
+                or acc_type.upper() == "EXPENSE"
+            )
+        for prefix in clean_accounts:
+            if acc_name == prefix or acc_name.startswith(prefix + ":"):
+                return True
+        return False
+
+    ensure_accounts_synced(db)
+    acc_meta_map: Dict[str, str] = {
+        a.full_name: (a.gujarati_name or a.name or a.full_name)
+        for a in db.query(models.ConsolidatedAccount).all()
+    }
+
+    txs = (
+        db.query(models.ConsolidatedTransaction)
+        .options(selectinload(models.ConsolidatedTransaction.splits))
+        .order_by(models.ConsolidatedTransaction.date.desc(), models.ConsolidatedTransaction.id.desc())
+        .all()
+    )
+
+    matched: List[Dict[str, Any]] = []
+    for tx in txs:
+        matching_splits = [
+            sp for sp in (tx.splits or [])
+            if is_target_account(sp.account_name, sp.account_type)
+        ]
+        if not matching_splits:
+            continue
+
+        # Fallback: sum positive expense splits in integer paise
+        net_paise = sum(int(round((sp.amount or 0.0) * 100)) for sp in matching_splits)
+        if net_paise <= 0:
+            continue
+
+        haystack_parts = [tx.description or "", tx.notes or ""] + [
+            sp.memo or "" for sp in matching_splits
+        ]
+        haystack = " ".join(p for p in haystack_parts if p).strip()
+        if not haystack:
+            continue
+
+        hit_kw: Optional[str] = None
+        for kw, pat in patterns:
+            if pat.search(haystack):
+                hit_kw = kw
+                break
+        if not hit_kw:
+            continue
+
+        target_split = max(matching_splits, key=lambda s: int(round((s.amount or 0.0) * 100)))
+        acc_full = target_split.account_name
+        acc_label = acc_meta_map.get(acc_full) or acc_full.split(":")[-1]
+
+        contra_splits = [
+            sp for sp in (tx.splits or [])
+            if sp.account_name != acc_full
+        ]
+        if contra_splits:
+            contra_names = []
+            for cs in contra_splits:
+                lbl = acc_meta_map.get(cs.account_name) or cs.account_name
+                if lbl not in contra_names:
+                    contra_names.append(lbl)
+            contra_label = ", ".join(contra_names)
+        else:
+            contra_label = "Cashbook"
+
+        matched.append({
+            "tx_id": tx.id,
+            "date": tx.date,
+            "description": tx.description or "",
+            "matched_keyword": hit_kw,
+            "account_name": acc_full,
+            "account_gujarati_name": acc_label,
+            "contra_account": contra_label,
+            "amount": net_paise / 100.0,
+        })
+
+    return matched
+
+
+def get_unmatched_cashbook_expenses(db: Session) -> List[Dict[str, Any]]:
+    """
+    Return all Cashbook EXPENSE transactions that do NOT match any configured
+    FamilyMember keyword/account rule — representing shared/unassigned 'Bhega Kharch'.
+    """
+    ensure_accounts_synced(db)
+    members = db.query(models.FamilyMember).all()
+    matched_tx_ids: Set[int] = set()
+    for member in members:
+        member_matches = match_member_cashbook_expenses(
+            db,
+            cashbook_accounts=member.cashbook_accounts or [],
+            mention_keywords=member.mention_keywords or [],
+        )
+        for item in member_matches:
+            matched_tx_ids.add(item["tx_id"])
+
+    acc_meta_map: Dict[str, str] = {
+        a.full_name: (a.gujarati_name or a.name or a.full_name)
+        for a in db.query(models.ConsolidatedAccount).all()
+    }
+
+    txs = (
+        db.query(models.ConsolidatedTransaction)
+        .options(selectinload(models.ConsolidatedTransaction.splits))
+        .order_by(models.ConsolidatedTransaction.date.desc(), models.ConsolidatedTransaction.id.desc())
+        .all()
+    )
+
+    unmatched: List[Dict[str, Any]] = []
+    for tx in txs:
+        if tx.id in matched_tx_ids:
+            continue
+
+        exp_splits = [
+            sp
+            for sp in (tx.splits or [])
+            if sp.account_name
+            and (
+                sp.account_name == "EXPENSES"
+                or sp.account_name.startswith("EXPENSES:")
+                or (sp.account_type or "").upper() == "EXPENSE"
+            )
+        ]
+        if not exp_splits:
+            continue
+
+        net_paise = sum(int(round((sp.amount or 0.0) * 100)) for sp in exp_splits)
+        if net_paise <= 0:
+            continue
+
+        target_split = max(exp_splits, key=lambda s: int(round((s.amount or 0.0) * 100)))
+        acc_full = target_split.account_name
+        acc_label = acc_meta_map.get(acc_full) or acc_full.split(":")[-1]
+
+        contra_splits = [
+            sp for sp in (tx.splits or []) if sp.account_name != acc_full
+        ]
+        if contra_splits:
+            contra_names: List[str] = []
+            for cs in contra_splits:
+                lbl = acc_meta_map.get(cs.account_name) or cs.account_name
+                if lbl not in contra_names:
+                    contra_names.append(lbl)
+            contra_label = ", ".join(contra_names)
+        else:
+            contra_label = "Cashbook"
+
+        unmatched.append({
+            "tx_id": tx.id,
+            "date": tx.date,
+            "description": tx.description or "",
+            "matched_keyword": "",
+            "account_name": acc_full,
+            "account_gujarati_name": acc_label,
+            "contra_account": contra_label,
+            "amount": net_paise / 100.0,
+        })
+
+    return unmatched

@@ -8,8 +8,12 @@ class User(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     username = Column(String, unique=True, index=True, nullable=False)
+    display_name = Column(String, nullable=True)
     hashed_password = Column(String, nullable=False)
     role = Column(String, default="member") # "admin" or "member"
+    is_active = Column(Boolean, default=True, nullable=False)
+    can_upload_csv = Column(Boolean, default=False, nullable=False)
+    last_active_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
 
     # Relationships
@@ -23,11 +27,35 @@ class FamilyMember(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String, unique=True, index=True, nullable=False) # e.g. Jayeshbhai
+    avatar_color = Column(String, nullable=True)
+    is_active = Column(Boolean, default=True, nullable=False)
     allowed_user_ids = Column(JSON, default=list, nullable=False)
+    expense_notify_user_ids = Column(JSON, default=list, nullable=False)
+    cashbook_accounts = Column(JSON, default=list, nullable=False)
+    mention_keywords = Column(JSON, default=list, nullable=False)
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
 
     # Relationships
     expenses = relationship("FamilyExpense", back_populates="family_member", cascade="all, delete-orphan")
+
+
+class Notification(Base):
+    __tablename__ = "notifications"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    actor_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    family_member_id = Column(Integer, ForeignKey("family_members.id", ondelete="CASCADE"), nullable=True)
+    title = Column(String, nullable=False)
+    message = Column(String, nullable=False)
+    kind = Column(String, default="info", nullable=False) # "add_expense_reminder" | "expense_added"
+    action_url = Column(String, nullable=True)
+    is_read = Column(Boolean, default=False, nullable=False, index=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+
+    __table_args__ = (
+        Index("ix_notifications_user_read", "user_id", "is_read", "created_at"),
+    )
 
 
 class FamilyExpense(Base):
@@ -60,6 +88,7 @@ class Business(Base):
     created_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     manager_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     custom_columns = Column(JSON, default=list, nullable=False)
+    is_archived = Column(Boolean, default=False, nullable=False)
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
 
     # Relationships
@@ -183,3 +212,30 @@ class ConsolidatedAccount(Base):
     display_order = Column(Integer, default=100)
     is_active = Column(Boolean, default=True)
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class FinancialYear(Base):
+    __tablename__ = "financial_years"
+
+    id = Column(Integer, primary_key=True, index=True)
+    label = Column(String, unique=True, index=True, nullable=False)
+    start_date = Column(Date, nullable=False, index=True)
+    end_date = Column(Date, nullable=False)
+    is_locked = Column(Boolean, default=False, nullable=False)
+    is_default = Column(Boolean, default=False, nullable=False)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class AuditLog(Base):
+    __tablename__ = "audit_logs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    actor_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    actor_username = Column(String, nullable=False)
+    action = Column(String, nullable=False, index=True)
+    entity_type = Column(String, nullable=False, index=True)
+    entity_id = Column(Integer, nullable=True)
+    entity_label = Column(String, nullable=True)
+    before_data = Column(JSON, nullable=True)
+    after_data = Column(JSON, nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False, index=True)

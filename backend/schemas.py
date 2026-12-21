@@ -1,6 +1,6 @@
 import datetime
 from pydantic import BaseModel, Field
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Union
 
 # Authentication Token schemas
 class Token(BaseModel):
@@ -16,11 +16,29 @@ class UserCreate(BaseModel):
     username: str
     password: str
     role: Optional[str] = "member"
+    display_name: Optional[str] = None
+    linked_member_id: Optional[int] = None
+    can_upload_csv: bool = False
+
+class UserAdminUpdate(BaseModel):
+    display_name: Optional[str] = None
+    role: Optional[str] = None
+    is_active: Optional[bool] = None
+    can_upload_csv: Optional[bool] = None
+    password: Optional[str] = None
+    linked_member_id: Optional[int] = None
+
+class CashbookUploadPermissionsUpdate(BaseModel):
+    user_ids: List[int] = []
 
 class UserResponse(BaseModel):
     id: int
     username: str
+    display_name: Optional[str] = None
     role: str
+    is_active: bool = True
+    can_upload_csv: bool = False
+    last_active_at: Optional[datetime.datetime] = None
     created_at: datetime.datetime
 
     class Config:
@@ -29,15 +47,42 @@ class UserResponse(BaseModel):
 # Family Member schemas
 class FamilyMemberCreate(BaseModel):
     name: str
+    avatar_color: Optional[str] = None
+    is_active: bool = True
     allowed_user_ids: List[int] = []
+    expense_notify_user_ids: List[int] = []
+    cashbook_accounts: List[str] = []
+    mention_keywords: List[str] = []
+
+class FamilyMemberUpdate(BaseModel):
+    name: Optional[str] = None
+    avatar_color: Optional[str] = None
+    is_active: Optional[bool] = None
+    allowed_user_ids: Optional[List[int]] = None
+    expense_notify_user_ids: Optional[List[int]] = None
 
 class FamilyMemberUpdateAccess(BaseModel):
     allowed_user_ids: List[int] = []
 
+class FamilyMemberRulesUpdate(BaseModel):
+    cashbook_accounts: List[str] = []
+    mention_keywords: List[str] = []
+    notify_members: bool = False
+    reminder_note: Optional[str] = None
+
+class FamilyMemberNotifyRequest(BaseModel):
+    user_ids: Optional[List[int]] = None
+    message: Optional[str] = None
+
 class FamilyMemberResponse(BaseModel):
     id: int
     name: str
+    avatar_color: Optional[str] = None
+    is_active: bool = True
     allowed_user_ids: List[int]
+    expense_notify_user_ids: List[int] = []
+    cashbook_accounts: List[str] = []
+    mention_keywords: List[str] = []
     created_at: datetime.datetime
 
     class Config:
@@ -47,7 +92,7 @@ class FamilyMemberResponse(BaseModel):
 class FamilyExpenseCreate(BaseModel):
     family_member_id: int
     amount: float = Field(gt=0)
-    category: str
+    category: str = "ઘરખર્ચ"
     description: Optional[str] = None
     date: datetime.date = Field(default_factory=datetime.date.today)
 
@@ -64,17 +109,54 @@ class FamilyExpenseResponse(BaseModel):
     class Config:
         from_attributes = True
 
+class CashbookMatchedExpenseItem(BaseModel):
+    tx_id: int
+    date: datetime.date
+    description: str
+    matched_keyword: str
+    account_name: str
+    account_gujarati_name: str
+    contra_account: str
+    amount: float
+
+class FamilyExpenseFeedResponse(BaseModel):
+    manual_expenses: List[FamilyExpenseResponse]
+    cashbook_expenses: List[CashbookMatchedExpenseItem]
+    cashbook_accounts: List[str] = []
+    mention_keywords: List[str] = []
+
+class NotificationResponse(BaseModel):
+    id: int
+    user_id: int
+    actor_user_id: Optional[int] = None
+    family_member_id: Optional[int] = None
+    title: str
+    message: str
+    kind: str
+    action_url: Optional[str] = None
+    is_read: bool
+    created_at: datetime.datetime
+
+    class Config:
+        from_attributes = True
+
 # Business schemas
 class BusinessCreate(BaseModel):
     name: str
     description: Optional[str] = None
     manager_id: Optional[int] = None
 
+class BusinessUpdate(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
+    manager_id: Optional[int] = None
+    is_archived: Optional[bool] = None
+
 class BusinessUpdateManager(BaseModel):
     manager_id: Optional[int] = None
 
 class BusinessUpdateColumns(BaseModel):
-    custom_columns: List[str]
+    custom_columns: List[Union[str, Dict[str, Any]]]
 
 class BusinessResponse(BaseModel):
     id: int
@@ -82,7 +164,9 @@ class BusinessResponse(BaseModel):
     description: Optional[str]
     created_by: Optional[int]
     manager_id: Optional[int]
-    custom_columns: List[str]
+    custom_columns: List[Union[str, Dict[str, Any]]]
+    is_archived: bool = False
+    records_count: int = 0
     created_at: datetime.datetime
 
     class Config:
@@ -196,3 +280,53 @@ class ConsolidatedSummaryResponse(BaseModel):
     available_categories: List[str]
     available_streams: List[str] = []
     available_accounts: List[str] = []
+
+
+class FinancialYearCreate(BaseModel):
+    label: str
+    start_date: datetime.date
+    end_date: datetime.date
+
+
+class FinancialYearResponse(BaseModel):
+    id: int
+    label: str
+    start_date: datetime.date
+    end_date: datetime.date
+    is_locked: bool = False
+    is_default: bool = False
+    entries_count: int = 0
+    created_at: datetime.datetime
+
+    class Config:
+        from_attributes = True
+
+
+class FinancialYearLockPayload(BaseModel):
+    is_locked: bool
+
+
+class KeywordPreviewRequest(BaseModel):
+    keywords: List[str]
+    exclude_member_id: Optional[int] = None
+
+
+class AuditLogResponse(BaseModel):
+    id: int
+    actor_user_id: Optional[int] = None
+    actor_username: str
+    action: str
+    entity_type: str
+    entity_id: Optional[int] = None
+    entity_label: Optional[str] = None
+    before_data: Optional[Dict[str, Any]] = None
+    after_data: Optional[Dict[str, Any]] = None
+    created_at: datetime.datetime
+
+    class Config:
+        from_attributes = True
+
+
+class SecureResetPayload(BaseModel):
+    confirm_word: str
+    password: str

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import {
   Home,
@@ -11,21 +11,28 @@ import {
   Search,
   ChevronRight,
   MoreHorizontal,
+  Bell,
   Check,
+  CheckCheck,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { useLanguage } from '../../context/LanguageContext';
 import { useTheme } from '../../context/ThemeContext';
+import { notificationApi } from '../../api';
+import { queryClient, queryKeys } from '../../lib/queryClient';
 import {
   prefetchConsolidatedPortal,
   prefetchAfterLogin,
+  useNotificationsQuery,
 } from '../../hooks/useLedgerQueries';
+import { formatRelativeTime } from '../../lib/format';
 import { BrandLogo } from '../ui/BrandLogo';
 import { Avatar } from '../ui/Avatar';
 import { Badge } from '../ui/Badge';
 import { DropdownMenu } from '../ui/DropdownMenu';
+import { Popover } from '../ui/Popover';
 import { Drawer } from '../ui/Drawer';
-import { Button } from '../ui/Button';
+import { Button, IconButton } from '../ui/Button';
 import { InlineBanner } from '../ui/Banner';
 import ThemeToggle from '../ThemeToggle';
 import LanguageToggle from '../LanguageToggle';
@@ -45,7 +52,33 @@ export default function AppShell({ children }: AppShellProps) {
   const [cmdOpen, setCmdOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [notifOpen, setNotifOpen] = useState(false);
+  const notifAnchorRef = useRef<HTMLDivElement>(null);
   const [sessionExpired, setSessionExpired] = useState(false);
+
+  const notificationsQ = useNotificationsQuery(Boolean(user));
+  const notifications = notificationsQ.data || [];
+  const unreadCount = notifications.filter((n) => !n.is_read).length;
+
+  const handleOpenNotification = async (n: (typeof notifications)[number]) => {
+    setNotifOpen(false);
+    if (!n.is_read) {
+      queryClient.setQueryData(queryKeys.notifications, (old: typeof notifications | undefined) =>
+        (old || []).map((x) => (x.id === n.id ? { ...x, is_read: true } : x))
+      );
+      void notificationApi.markRead(n.id).catch(() => {});
+    }
+    if (n.action_url) {
+      navigate(n.action_url);
+    }
+  };
+
+  const handleMarkAllRead = async () => {
+    queryClient.setQueryData(queryKeys.notifications, (old: typeof notifications | undefined) =>
+      (old || []).map((x) => ({ ...x, is_read: true }))
+    );
+    await notificationApi.markAllRead().catch(() => {});
+  };
   const [isOffline, setIsOffline] = useState(
     typeof navigator !== 'undefined' ? !navigator.onLine : false
   );
@@ -84,6 +117,9 @@ export default function AppShell({ children }: AppShellProps) {
 
   const isRouteActive = (to: string) => {
     if (to === '/dashboard') return location.pathname === '/dashboard';
+    if (to === '/dashboard/admin') {
+      return location.pathname.startsWith('/dashboard/admin') || location.pathname.startsWith('/admin');
+    }
     return location.pathname.startsWith(to);
   };
 
@@ -91,7 +127,7 @@ export default function AppShell({ children }: AppShellProps) {
     if (location.pathname.startsWith('/dashboard/business')) return t('navBusiness');
     if (location.pathname.startsWith('/dashboard/expenses')) return t('navFamily');
     if (location.pathname.startsWith('/dashboard/consolidated')) return t('navCashbook');
-    if (location.pathname.startsWith('/dashboard/admin')) return t('navAdmin');
+    if (location.pathname.startsWith('/dashboard/admin') || location.pathname.startsWith('/admin')) return t('navAdmin');
     return t('navHome');
   })();
 
@@ -224,6 +260,109 @@ export default function AppShell({ children }: AppShellProps) {
                 ⌘K
               </kbd>
             </button>
+
+            <div ref={notifAnchorRef} style={{ position: 'relative', display: 'inline-flex' }}>
+              <IconButton
+                label={t('notificationsTitle')}
+                onClick={() => setNotifOpen((o) => !o)}
+                aria-expanded={notifOpen}
+              >
+                <Bell size={17} strokeWidth={1.75} />
+              </IconButton>
+              {unreadCount > 0 && (
+                <span
+                  aria-label={`${unreadCount} unread`}
+                  className="tabular-nums"
+                  style={{
+                    position: 'absolute',
+                    top: 2,
+                    right: 2,
+                    minWidth: 18,
+                    height: 18,
+                    padding: '0 4px',
+                    borderRadius: 'var(--radius-full)',
+                    background: 'var(--expense)',
+                    color: '#FFFFFF',
+                    fontSize: '0.68rem',
+                    fontWeight: 700,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    pointerEvents: 'none',
+                    border: '2px solid var(--bg-surface)',
+                  }}
+                >
+                  {unreadCount > 9 ? '9+' : unreadCount}
+                </span>
+              )}
+
+              <Popover
+                open={notifOpen}
+                onClose={() => setNotifOpen(false)}
+                anchorRef={notifAnchorRef}
+                mobileTitle={t('notificationsTitle')}
+                align="right"
+                minWidth={310}
+                maxWidth={360}
+                maxHeight={420}
+              >
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingBottom: 6, borderBottom: '1px solid var(--border)' }}>
+                    <span style={{ fontWeight: 700, fontSize: '0.86rem' }}>
+                      {t('notificationsTitle')} {unreadCount > 0 ? `(${unreadCount})` : ''}
+                    </span>
+                    {unreadCount > 0 && (
+                      <Button size="sm" variant="ghost" leftIcon={<CheckCheck size={14} />} onClick={() => void handleMarkAllRead()}>
+                        {t('markAllRead')}
+                      </Button>
+                    )}
+                  </div>
+
+                  {notifications.length === 0 ? (
+                    <div style={{ padding: '20px 10px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.84rem' }}>
+                      {t('noNotifications')}
+                    </div>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                      {notifications.map((n) => (
+                        <button
+                          key={n.id}
+                          type="button"
+                          onClick={() => void handleOpenNotification(n)}
+                          style={{
+                            textAlign: 'left',
+                            padding: '10px 12px',
+                            borderRadius: 'var(--radius-md)',
+                            border: `1px solid ${n.is_read ? 'transparent' : 'var(--gold-border)'}`,
+                            background: n.is_read ? 'transparent' : 'var(--gold-tint)',
+                            cursor: 'pointer',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 4,
+                            width: '100%',
+                          }}
+                        >
+                          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'center' }}>
+                            <span style={{ fontWeight: 700, fontSize: '0.82rem', color: 'var(--text-primary)' }}>
+                              {n.title}
+                            </span>
+                            {!n.is_read && (
+                              <span style={{ width: 7, height: 7, borderRadius: '50%', background: 'var(--expense)', flexShrink: 0 }} />
+                            )}
+                          </div>
+                          <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', lineHeight: 1.4 }}>
+                            {n.message}
+                          </span>
+                          <span className="type-caption" style={{ fontSize: '0.7rem' }}>
+                            {formatRelativeTime(new Date(n.created_at).getTime(), language)}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </Popover>
+            </div>
 
             <LanguageToggle />
             <ThemeToggle />

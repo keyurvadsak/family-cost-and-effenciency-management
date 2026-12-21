@@ -53,17 +53,28 @@ export function formatApiError(
 }
 
 // Types
+import type { RawCustomColumn } from './lib/customColumns';
+
 export interface User {
   id: number;
   username: string;
+  display_name?: string | null;
   role: 'admin' | 'member';
+  is_active?: boolean;
+  can_upload_csv?: boolean;
+  last_active_at?: string | null;
   created_at: string;
 }
 
 export interface FamilyMember {
   id: number;
   name: string;
+  avatar_color?: string | null;
+  is_active?: boolean;
   allowed_user_ids: number[];
+  expense_notify_user_ids?: number[];
+  cashbook_accounts?: string[];
+  mention_keywords?: string[];
   created_at: string;
 }
 
@@ -78,13 +89,46 @@ export interface FamilyExpense {
   created_at: string;
 }
 
+export interface CashbookMatchedExpense {
+  tx_id: number;
+  date: string;
+  description: string;
+  matched_keyword: string;
+  account_name: string;
+  account_gujarati_name: string;
+  contra_account: string;
+  amount: number;
+}
+
+export interface FamilyExpenseFeed {
+  manual_expenses: FamilyExpense[];
+  cashbook_expenses: CashbookMatchedExpense[];
+  cashbook_accounts: string[];
+  mention_keywords: string[];
+}
+
+export interface AppNotification {
+  id: number;
+  user_id: number;
+  actor_user_id: number | null;
+  family_member_id: number | null;
+  title: string;
+  message: string;
+  kind: 'add_expense_reminder' | 'expense_added' | string;
+  action_url: string | null;
+  is_read: boolean;
+  created_at: string;
+}
+
 export interface Business {
   id: number;
   name: string;
   description: string | null;
   created_by: number | null;
   manager_id: number | null;
-  custom_columns?: string[];
+  custom_columns?: RawCustomColumn[];
+  is_archived?: boolean;
+  records_count?: number;
   created_at: string;
 }
 
@@ -142,12 +186,58 @@ export const familyApi = {
     const response = await api.get('/family-members');
     return response.data;
   },
-  create: async (name: string, allowed_user_ids?: number[]): Promise<FamilyMember> => {
-    const response = await api.post('/family-members', { name, allowed_user_ids: allowed_user_ids || [] });
+  create: async (
+    name: string,
+    allowed_user_ids?: number[],
+    cashbook_accounts?: string[],
+    mention_keywords?: string[],
+    opts?: { avatar_color?: string | null; is_active?: boolean; expense_notify_user_ids?: number[] }
+  ): Promise<FamilyMember> => {
+    const response = await api.post('/family-members', {
+      name,
+      allowed_user_ids: allowed_user_ids || [],
+      expense_notify_user_ids: opts?.expense_notify_user_ids || [],
+      cashbook_accounts: cashbook_accounts || ['ALL_EXPENSES'],
+      mention_keywords: mention_keywords || [],
+      avatar_color: opts?.avatar_color,
+      is_active: opts?.is_active ?? true,
+    });
+    return response.data;
+  },
+  update: async (
+    id: number,
+    payload: {
+      name?: string;
+      avatar_color?: string | null;
+      is_active?: boolean;
+      allowed_user_ids?: number[];
+      expense_notify_user_ids?: number[];
+    }
+  ): Promise<FamilyMember> => {
+    const response = await api.patch(`/family-members/${id}`, payload);
     return response.data;
   },
   updateAccess: async (id: number, allowed_user_ids: number[]): Promise<FamilyMember> => {
     const response = await api.patch(`/family-members/${id}/access`, { allowed_user_ids });
+    return response.data;
+  },
+  updateRules: async (
+    id: number,
+    payload: {
+      cashbook_accounts: string[];
+      mention_keywords: string[];
+      notify_members?: boolean;
+      reminder_note?: string;
+    }
+  ): Promise<FamilyMember> => {
+    const response = await api.patch(`/family-members/${id}/rules`, payload);
+    return response.data;
+  },
+  notifyMembers: async (
+    id: number,
+    payload: { user_ids?: number[]; message?: string }
+  ): Promise<{ notified_count: number }> => {
+    const response = await api.post(`/family-members/${id}/notify`, payload);
     return response.data;
   },
   delete: async (id: number): Promise<void> => {
@@ -161,10 +251,18 @@ export const expenseApi = {
     const response = await api.get(`/expenses/${familyMemberId}`);
     return response.data;
   },
+  getFeedByMember: async (familyMemberId: number): Promise<FamilyExpenseFeed> => {
+    const response = await api.get(`/expenses/${familyMemberId}/feed`);
+    return response.data;
+  },
+  getBhegaFeed: async (): Promise<FamilyExpenseFeed> => {
+    const response = await api.get('/expenses/bhega/feed');
+    return response.data;
+  },
   create: async (payload: {
     family_member_id: number;
     amount: number;
-    category: string;
+    category?: string;
     description?: string;
     date?: string;
   }): Promise<FamilyExpense> => {
@@ -174,6 +272,19 @@ export const expenseApi = {
   delete: async (id: number): Promise<void> => {
     await api.delete(`/expenses/${id}`);
   }
+};
+
+export const notificationApi = {
+  list: async (): Promise<AppNotification[]> => {
+    const response = await api.get('/notifications');
+    return response.data;
+  },
+  markRead: async (id: number): Promise<void> => {
+    await api.post(`/notifications/${id}/read`);
+  },
+  markAllRead: async (): Promise<void> => {
+    await api.post('/notifications/read-all');
+  },
 };
 
 // Business API methods
@@ -190,7 +301,19 @@ export const businessApi = {
     const response = await api.patch(`/businesses/${id}/manager`, { manager_id });
     return response.data;
   },
-  updateColumns: async (id: number, custom_columns: string[]): Promise<Business> => {
+  update: async (
+    id: number,
+    payload: {
+      name?: string;
+      description?: string | null;
+      manager_id?: number | null;
+      is_archived?: boolean;
+    }
+  ): Promise<Business> => {
+    const response = await api.patch(`/businesses/${id}`, payload);
+    return response.data;
+  },
+  updateColumns: async (id: number, custom_columns: RawCustomColumn[]): Promise<Business> => {
     const response = await api.put(`/businesses/${id}/columns`, { custom_columns });
     return response.data;
   },
@@ -210,6 +333,20 @@ export const businessApi = {
     custom_data: Record<string, any>;
   }): Promise<BusinessRecord> => {
     const response = await api.post('/business-records', payload);
+    return response.data;
+  },
+  updateRecord: async (
+    recordId: number,
+    payload: {
+      business_id: number;
+      date: string;
+      cost: number;
+      revenue: number;
+      expenses: number;
+      custom_data: Record<string, any>;
+    }
+  ): Promise<BusinessRecord> => {
+    const response = await api.put(`/business-records/${recordId}`, payload);
     return response.data;
   },
   deleteRecord: async (id: number): Promise<void> => {
@@ -234,10 +371,143 @@ export const businessApi = {
   }
 };
 
+export const financialYearApi = {
+  list: async (): Promise<FinancialYear[]> => {
+    const response = await api.get('/financial-years');
+    return response.data;
+  },
+  create: async (payload: { label: string; start_date: string; end_date: string }): Promise<FinancialYear> => {
+    const response = await api.post('/financial-years', payload);
+    return response.data;
+  },
+  update: async (id: number, payload: { label: string; start_date: string; end_date: string }): Promise<FinancialYear> => {
+    const response = await api.put(`/financial-years/${id}`, payload);
+    return response.data;
+  },
+  lock: async (id: number, is_locked: boolean): Promise<FinancialYear> => {
+    const response = await api.patch(`/financial-years/${id}/lock`, { is_locked });
+    return response.data;
+  },
+  setDefault: async (id: number): Promise<FinancialYear> => {
+    const response = await api.post(`/financial-years/${id}/default`);
+    return response.data;
+  },
+  delete: async (id: number): Promise<void> => {
+    await api.delete(`/financial-years/${id}`);
+  },
+};
+
+export const adminApi = {
+  getOverview: async (): Promise<AdminOverviewData> => {
+    const response = await api.get('/admin/overview');
+    return response.data;
+  },
+  previewKeywords: async (keywords: string[], exclude_member_id?: number): Promise<KeywordPreviewResult> => {
+    const response = await api.post('/admin/keyword-preview', { keywords, exclude_member_id });
+    return response.data;
+  },
+  createUser: async (payload: {
+    username: string;
+    password: string;
+    role: 'admin' | 'member';
+    display_name?: string;
+    linked_member_id?: number;
+    can_upload_csv?: boolean;
+  }): Promise<User> => {
+    const response = await api.post('/admin/users', payload);
+    return response.data;
+  },
+  updateUser: async (
+    id: number,
+    payload: {
+      display_name?: string;
+      role?: 'admin' | 'member';
+      is_active?: boolean;
+      can_upload_csv?: boolean;
+      password?: string;
+      linked_member_id?: number | null;
+    }
+  ): Promise<User> => {
+    const response = await api.patch(`/admin/users/${id}`, payload);
+    return response.data;
+  },
+  deleteUser: async (id: number): Promise<void> => {
+    await api.delete(`/admin/users/${id}`);
+  },
+  updateCashbookUploadPermissions: async (user_ids: number[]): Promise<User[]> => {
+    const response = await api.put('/admin/cashbook/upload-permissions', { user_ids });
+    return response.data;
+  },
+  getAuditLogs: async (params?: { start_date?: string; end_date?: string; actor_user_id?: number }): Promise<AuditLogEntry[]> => {
+    const response = await api.get('/admin/audit-logs', { params });
+    return response.data;
+  },
+  getAdminNotifications: async (): Promise<AppNotification[]> => {
+    const response = await api.get('/admin/notifications');
+    return response.data;
+  },
+};
+
 
 // ═══════════════════════════════════════════════════════════════
 // CONSOLIDATED MASTER JOINT LEDGER (બધા નો મિક્સ હિસાબ)
 // ═══════════════════════════════════════════════════════════════
+
+export interface FinancialYear {
+  id: number;
+  label: string;
+  start_date: string; // YYYY-MM-DD
+  end_date: string;   // YYYY-MM-DD
+  is_locked?: boolean;
+  is_default?: boolean;
+  entries_count?: number;
+  created_at: string;
+}
+
+export interface AuditLogEntry {
+  id: number;
+  actor_user_id: number | null;
+  actor_username: string;
+  action: string;
+  entity_type: string;
+  entity_id: number | null;
+  entity_label: string | null;
+  before_data?: Record<string, any> | null;
+  after_data?: Record<string, any> | null;
+  created_at: string;
+}
+
+export interface AdminOverviewData {
+  counts: {
+    family_members: number;
+    businesses: number;
+    active_users: number;
+    total_users: number;
+    current_fy: string;
+  };
+  needs_attention: {
+    members_without_login: { id: number; name: string }[];
+    businesses_without_operator: { id: number; name: string }[];
+    unmatched_cashbook_count: number;
+  };
+  recent_activity: AuditLogEntry[];
+}
+
+export interface KeywordPreviewResult {
+  match_count: number;
+  total_amount: number;
+  matches: CashbookMatchedExpense[];
+  conflicts: { keyword: string; member_id: number; member_name: string }[];
+  warnings: string[];
+}
+
+export interface ConsolidatedBatch {
+  source_batch: string;
+  tx_count: number;
+  date_min: string | null;
+  date_max: string | null;
+  uploaded_at: string | null;
+}
 
 export interface ConsolidatedSplit {
   id: number;
@@ -300,6 +570,8 @@ export interface ConsolidatedSummary {
 export interface ConsolidatedFilterParams {
   financial_year?: string;
   month?: string;
+  start_date?: string;
+  end_date?: string;
   primary_account?: string;
   business_stream?: string;
   flow_type?: string;
@@ -452,12 +724,18 @@ export interface AccountStatementData {
 }
 
 export const consolidatedApi = {
-  getAccountsTree: async (): Promise<AccountTreeNode[]> => {
-    const response = await api.get('/consolidated/accounts-tree');
+  getAccountsTree: async (params?: { start_date?: string; end_date?: string }): Promise<AccountTreeNode[]> => {
+    const response = await api.get('/consolidated/accounts-tree', { params });
     return response.data;
   },
-  getBalanceSheet: async (asOfDate?: string): Promise<BalanceSheetData> => {
-    const response = await api.get('/consolidated/balance-sheet', { params: { as_of_date: asOfDate } });
+  getBalanceSheet: async (
+    asOfDate?: string,
+    startDate?: string,
+    endDate?: string
+  ): Promise<BalanceSheetData> => {
+    const response = await api.get('/consolidated/balance-sheet', {
+      params: { as_of_date: asOfDate, start_date: startDate, end_date: endDate },
+    });
     return response.data;
   },
   getIncomeStatement: async (startDate?: string, endDate?: string): Promise<IncomeStatementData> => {
@@ -466,7 +744,7 @@ export const consolidatedApi = {
   },
   getAccountStatement: async (
     account: string,
-    opts?: { limit?: number; offset?: number; search?: string }
+    opts?: { limit?: number; offset?: number; search?: string; start_date?: string; end_date?: string }
   ): Promise<AccountStatementData> => {
     const response = await api.get('/consolidated/account-statement', {
       params: { account, ...opts },
@@ -499,6 +777,14 @@ export const consolidatedApi = {
   },
   resetAll: async (): Promise<{ message: string }> => {
     const response = await api.delete('/consolidated/reset');
+    return response.data;
+  },
+  resetAllSecure: async (confirm_word: string, password: string): Promise<{ message: string; deleted_count: number }> => {
+    const response = await api.post('/consolidated/reset-secure', { confirm_word, password });
+    return response.data;
+  },
+  getBatches: async (): Promise<ConsolidatedBatch[]> => {
+    const response = await api.get('/consolidated/batches');
     return response.data;
   },
   getAccountsList: async (): Promise<ConsolidatedAccountRecord[]> => {

@@ -20,15 +20,25 @@ export const queryKeys = {
   users: ['users'] as const,
   familyMembers: ['family', 'members'] as const,
   familyExpenses: (memberId: number) => ['family', 'expenses', memberId] as const,
+  familyExpensesFeed: (memberId: number) => ['family', 'expensesFeed', memberId] as const,
+  bhegaExpensesFeed: ['family', 'expensesFeed', 'bhega'] as const,
+  notifications: ['notifications'] as const,
+  financialYears: ['financialYears'] as const,
+  adminOverview: ['admin', 'overview'] as const,
+  adminAuditLogs: (paramsKey = 'all') => ['admin', 'auditLogs', paramsKey] as const,
+  adminNotifications: ['admin', 'notifications'] as const,
+  consolidatedBatches: ['consolidated', 'batches'] as const,
   businesses: ['businesses'] as const,
   businessRecords: (bizId: number) => ['businesses', bizId, 'records'] as const,
   businessInvestments: (bizId: number) => ['businesses', bizId, 'investments'] as const,
   consolidatedSummary: (paramsKey = 'default') => ['consolidated', 'summary', paramsKey] as const,
-  consolidatedTree: ['consolidated', 'tree'] as const,
-  balanceSheet: (asOfDate: string) => ['consolidated', 'balanceSheet', asOfDate] as const,
+  consolidatedTree: (startDate = '', endDate = '') =>
+    ['consolidated', 'tree', startDate, endDate] as const,
+  balanceSheet: (startDate = '', endDate = '') =>
+    ['consolidated', 'balanceSheet', startDate, endDate] as const,
   incomeStatement: (startDate: string, endDate: string) =>
     ['consolidated', 'incomeStatement', startDate, endDate] as const,
-  accountStatement: (account: string, search = '') =>
-    ['consolidated', 'accountStatement', account, search] as const,
+  accountStatement: (account: string, search = '', startDate = '', endDate = '') =>
+    ['consolidated', 'accountStatement', account, search, startDate, endDate] as const,
   consolidatedAccounts: ['consolidated', 'accounts'] as const,
 };

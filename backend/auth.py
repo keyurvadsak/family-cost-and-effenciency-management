@@ -63,13 +63,22 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
     user = db.query(models.User).filter(models.User.username == token_data.username).first()
     if user is None:
         raise credentials_exception
+    if getattr(user, "is_active", True) is False:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account is disabled. Contact an administrator.",
+        )
 
     # Store lightweight detached snapshot so subsequent requests skip DB roundtrip
     snapshot = models.User(
         id=user.id,
         username=user.username,
+        display_name=getattr(user, "display_name", None),
         hashed_password="",
         role=user.role,
+        is_active=getattr(user, "is_active", True),
+        can_upload_csv=bool(getattr(user, "can_upload_csv", False)),
+        last_active_at=getattr(user, "last_active_at", None),
         created_at=user.created_at,
     )
     user_cache.set(f"user:{token_data.username}", snapshot)

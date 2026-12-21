@@ -1,20 +1,18 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
-  Upload,
   Printer,
   RefreshCw,
-  Trash2,
   Calendar,
   TrendingUp,
   Scale,
-  Settings,
   Search,
+  Settings,
+  Trash2,
+  Upload,
   BookOpen,
   ChevronsDown,
   ChevronsUp,
-  Save,
-  Edit3,
   AlertTriangle,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
@@ -25,7 +23,6 @@ import {
   consolidatedApi,
   formatApiError,
   type AccountTreeNode,
-  type ConsolidatedUploadResponse,
   type StatementItem,
 } from '../api';
 import {
@@ -34,25 +31,24 @@ import {
   useBalanceSheetQuery,
   useIncomeStatementQuery,
   useAccountStatementQuery,
-  useConsolidatedAccountsListQuery,
   useInvalidateConsolidated,
-  useUpdateConsolidatedAccountMutation,
   prefetchAccountStatement,
+  useFinancialYearsQuery,
 } from '../hooks/useLedgerQueries';
 import {
   formatDisplayDate,
   formatINR,
   formatRelativeTime,
 } from '../lib/format';
-import { formatPaiseINR, toPaise } from '../lib/money';
 import { Button, IconButton } from '../components/ui/Button';
-import { Input, DatePicker, DateRange } from '../components/ui/FormControls';
-import { Badge, accountTypeTone } from '../components/ui/Badge';
+import { Input } from '../components/ui/FormControls';
+import { PeriodFilterControl, usePeriodFilterState } from '../components/ui/PeriodFilterControl';
+import { Badge } from '../components/ui/Badge';
 import { KpiTile } from '../components/ui/KpiTile';
 import { SegmentedTabs } from '../components/ui/SegmentedTabs';
 import { AccountTreeRow } from '../components/ui/AccountTreeRow';
 import { AccountStatementDrawer } from '../components/ledger/AccountStatementDrawer';
-import { Drawer } from '../components/ui/Drawer';
+import { CashbookCsvUploadDrawer, CashbookManageAccountsDrawer } from '../components/admin/CashbookCsvDrawers';
 import { ConfirmDialog } from '../components/ui/ConfirmDialog';
 import { DropdownMenu } from '../components/ui/DropdownMenu';
 import { LoadingOverlay } from '../components/ui/LoadingOverlay';
@@ -115,28 +111,54 @@ const StatementRow: React.FC<StatementRowProps> = ({ item, depth = 0, onSelectAc
 };
 
 export default function ConsolidatedLedgerPage() {
-  const { isAdmin } = useAuth();
+  const { user, isAdmin } = useAuth();
   const { showToast } = useToast();
   const { t, language } = useLanguage();
   const isMobile = useIsMobile();
   const [searchParams, setSearchParams] = useSearchParams();
   const invalidateConsolidated = useInvalidateConsolidated();
+  const canUploadCsv = isAdmin || Boolean(user?.can_upload_csv);
 
   const initialView = searchParams.get('view');
   const [viewMode, setViewMode] = useState<'tree' | 'balance_sheet' | 'income_statement'>(
     initialView === 'balance_sheet' || initialView === 'income_statement' ? initialView : 'tree'
   );
 
-  // Date filters for Statements
-  const [balanceSheetDate, setBalanceSheetDate] = useState('2026-12-31');
-  const [incomeStartDate, setIncomeStartDate] = useState('2025-11-01');
-  const [incomeEndDate, setIncomeEndDate] = useState('2026-12-31');
+  const fyQ = useFinancialYearsQuery();
+  const {
+    selection: periodFilter,
+    setSelection: setPeriodFilter,
+    customStart: periodStartDate,
+    setCustomStart: setPeriodStartDate,
+    customEnd: periodEndDate,
+    setCustomEnd: setPeriodEndDate,
+    latestFourFys,
+    bounds: periodBounds,
+  } = usePeriodFilterState(fyQ.data);
 
-  // Queries (only fetch active statement tab lazily)
-  const summaryQ = useConsolidatedSummaryQuery();
-  const treeQ = useConsolidatedTreeQuery(viewMode === 'tree');
-  const bsQ = useBalanceSheetQuery(balanceSheetDate, viewMode === 'balance_sheet');
-  const incQ = useIncomeStatementQuery(incomeStartDate, incomeEndDate, viewMode === 'income_statement');
+  const filterStart = periodBounds?.startDate || '';
+  const filterEnd = periodBounds?.endDate || '';
+
+  const effectiveIncomeBounds = useMemo(() => {
+    if (!periodBounds) {
+      return { startDate: '2000-01-01', endDate: '2099-12-31' };
+    }
+    return {
+      startDate: periodBounds.startDate || '2000-01-01',
+      endDate: periodBounds.endDate || '2099-12-31',
+    };
+  }, [periodBounds]);
+
+  // Queries (all dynamically filtered by the unified period filter; only fetch active tab)
+  const queriesReady = !fyQ.isLoading;
+  const summaryQ = useConsolidatedSummaryQuery(filterStart, filterEnd, queriesReady);
+  const treeQ = useConsolidatedTreeQuery(viewMode === 'tree' && queriesReady, filterStart, filterEnd);
+  const bsQ = useBalanceSheetQuery(filterStart, filterEnd, viewMode === 'balance_sheet' && queriesReady);
+  const incQ = useIncomeStatementQuery(
+    effectiveIncomeBounds.startDate,
+    effectiveIncomeBounds.endDate,
+    viewMode === 'income_statement' && queriesReady
+  );
 
   const summary = summaryQ.data;
   const accountsTree = treeQ.data || [];
@@ -189,35 +211,40 @@ export default function ConsolidatedLedgerPage() {
     };
   }, [accountParam, accountMetaOverride, accountsTree]);
 
-  const stmtQ = useAccountStatementQuery(selectedAccountMeta?.fullName ?? null);
+  const stmtQ = useAccountStatementQuery(
+    selectedAccountMeta?.fullName ?? null,
+    filterStart,
+    filterEnd
+  );
   const accountStatement = stmtQ.data;
 
-  // CSV Upload Drawer + Client-side Preview
+  const uploadParam = searchParams.get('upload');
   const [showUploadDrawer, setShowUploadDrawer] = useState(false);
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
-  const [selectedTypeFile, setSelectedTypeFile] = useState<File | null>(null);
-  const [uploadLoading, setUploadLoading] = useState(false);
-  const [uploadResult, setUploadResult] = useState<ConsolidatedUploadResponse | null>(null);
-  const [csvPreview, setCsvPreview] = useState<{
-    rowCount: number;
-    txCount: number;
-    debitPaise: number;
-    creditPaise: number;
-    balanced: boolean;
-    sampleRows: Array<{ date: string; account: string; desc: string; amount: number }>;
-  } | null>(null);
-
-  // Manage Accounts Drawer
   const [showManageAccounts, setShowManageAccounts] = useState(false);
-  const accountsListQ = useConsolidatedAccountsListQuery(showManageAccounts);
-  const updateAccMut = useUpdateConsolidatedAccountMutation();
-  const [editingAccountId, setEditingAccountId] = useState<number | null>(null);
-  const [editGujaratiName, setEditGujaratiName] = useState('');
-  const [editBusinessStream, setEditBusinessStream] = useState('');
-
-  // Clear All Confirmation
   const [showResetDialog, setShowResetDialog] = useState(false);
   const [resetLoading, setResetLoading] = useState(false);
+
+  useEffect(() => {
+    if (uploadParam === '1' && canUploadCsv) {
+      setShowUploadDrawer(true);
+      setSearchParams({ view: viewMode }, { replace: true });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [uploadParam, canUploadCsv]);
+
+  const handleResetAll = async () => {
+    setResetLoading(true);
+    try {
+      const res = await consolidatedApi.resetAll();
+      invalidateConsolidated();
+      setShowResetDialog(false);
+      showToast(res.message);
+    } catch (err: any) {
+      showToast(formatApiError(err, t), 'error', { retryLabel: t('retry'), onRetry: () => void handleResetAll() });
+    } finally {
+      setResetLoading(false);
+    }
+  };
 
   const handleOpenAccount = (
     fullName: string,
@@ -275,109 +302,6 @@ export default function ConsolidatedLedgerPage() {
   };
 
   const visibleTree = useMemo(() => filterTree(accountsTree, treeSearch), [accountsTree, treeSearch]);
-
-  const parseCsvPreview = async (file: File | null) => {
-    setSelectedFile(file);
-    if (!file) {
-      setCsvPreview(null);
-      return;
-    }
-    try {
-      const text = await file.text();
-      const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
-      if (lines.length < 2) {
-        setCsvPreview(null);
-        return;
-      }
-      const parseLine = (line: string) => {
-        const cols: string[] = [];
-        let cur = '';
-        let inQuotes = false;
-        for (let i = 0; i < line.length; i++) {
-          const ch = line[i];
-          if (ch === '"') inQuotes = !inQuotes;
-          else if (ch === ',' && !inQuotes) {
-            cols.push(cur.trim());
-            cur = '';
-          } else cur += ch;
-        }
-        cols.push(cur.trim());
-        return cols;
-      };
-      const headers = parseLine(lines[0]).map((h) => h.replace(/^\uFEFF/, '').toLowerCase());
-      const idxDate = headers.findIndex((h) => h === 'date');
-      const idxTx = headers.findIndex((h) => h === 'transaction id');
-      const idxDesc = headers.findIndex((h) => h === 'description');
-      const idxAcc = headers.findIndex((h) => h === 'full account name');
-      const idxAmt = headers.findIndex((h) => h === 'amount num.');
-
-      const txIds = new Set<string>();
-      let debitPaise = 0;
-      let creditPaise = 0;
-      const sampleRows: Array<{ date: string; account: string; desc: string; amount: number }> = [];
-
-      for (let i = 1; i < lines.length; i++) {
-        const cols = parseLine(lines[i]);
-        const txId = idxTx >= 0 ? cols[idxTx] : String(i);
-        if (txId) txIds.add(txId);
-        const amtNum = idxAmt >= 0 ? parseFloat((cols[idxAmt] || '0').replace(/,/g, '')) || 0 : 0;
-        const p = toPaise(amtNum);
-        if (p > 0) debitPaise += p;
-        else if (p < 0) creditPaise += Math.abs(p);
-
-        if (sampleRows.length < 5) {
-          sampleRows.push({
-            date: idxDate >= 0 ? cols[idxDate] || '' : '',
-            account: idxAcc >= 0 ? cols[idxAcc] || '' : '',
-            desc: idxDesc >= 0 ? cols[idxDesc] || '' : '',
-            amount: amtNum,
-          });
-        }
-      }
-
-      setCsvPreview({
-        rowCount: lines.length - 1,
-        txCount: txIds.size,
-        debitPaise,
-        creditPaise,
-        balanced: debitPaise === creditPaise,
-        sampleRows,
-      });
-    } catch {
-      setCsvPreview(null);
-    }
-  };
-
-  const handleCsvUpload = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedFile) return;
-    setUploadLoading(true);
-    setUploadResult(null);
-    try {
-      const res = await consolidatedApi.upload(selectedFile, selectedTypeFile);
-      setUploadResult(res);
-      await invalidateConsolidated();
-      showToast(res.message);
-    } catch (err: any) {
-      showToast(formatApiError(err, t), 'error', { retryLabel: t('retry'), onRetry: () => void handleCsvUpload(e) });
-    } finally {
-      setUploadLoading(false);
-    }
-  };
-
-  const handleResetAll = async () => {
-    setResetLoading(true);
-    try {
-      const res = await consolidatedApi.resetAll();
-      await invalidateConsolidated();
-      setShowResetDialog(false);
-      showToast(res.message);
-    } catch (err: any) {
-      showToast(formatApiError(err, t), 'error', { retryLabel: t('retry'), onRetry: () => void handleResetAll() });
-    } finally {
-      setResetLoading(false);
-    }
-  };
 
   const isAnyFetching = summaryQ.isFetching || treeQ.isFetching || bsQ.isFetching || incQ.isFetching;
   const updatedAt = Math.max(summaryQ.dataUpdatedAt || 0, treeQ.dataUpdatedAt || 0);
@@ -447,39 +371,79 @@ export default function ConsolidatedLedgerPage() {
             <RefreshCw size={16} className={isAnyFetching ? 'animate-spin' : ''} />
           </IconButton>
 
-          <Button
-            variant="primary"
-            size="sm"
-            leftIcon={<Upload size={15} />}
-            onClick={() => {
-              setUploadResult(null);
-              setShowUploadDrawer(true);
-            }}
-          >
-            {t('uploadCsv')}
-          </Button>
+          {canUploadCsv && (
+            <Button
+              variant="primary"
+              size="sm"
+              leftIcon={<Upload size={15} />}
+              onClick={() => setShowUploadDrawer(true)}
+            >
+              {t('uploadCsv')}
+            </Button>
+          )}
 
-          <DropdownMenu
-            label={t('actions')}
-            items={[
-              {
-                label: t('manageAccounts'),
-                icon: <Settings size={15} />,
-                onClick: () => setShowManageAccounts(true),
-              },
-              ...(isAdmin
-                ? [
-                    {
-                      label: t('clearAllData'),
-                      icon: <Trash2 size={15} />,
-                      danger: true,
-                      onClick: () => setShowResetDialog(true),
-                    },
-                  ]
-                : []),
-            ]}
+          {isAdmin && (
+            <DropdownMenu
+              label={t('actions')}
+              items={[
+                {
+                  label: t('manageAccounts'),
+                  icon: <Settings size={15} />,
+                  onClick: () => setShowManageAccounts(true),
+                },
+                {
+                  label: t('clearAllData'),
+                  icon: <Trash2 size={15} />,
+                  danger: true,
+                  onClick: () => setShowResetDialog(true),
+                },
+              ]}
+            />
+          )}
+        </div>
+      </div>
+
+      {/* Unified Titled Date Filter Bar (Controls KPIs, Chart of Accounts, Balance Sheet & Income Statement) */}
+      <div
+        className="mh-card no-print"
+        style={{
+          padding: '12px 16px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          flexWrap: 'wrap',
+          gap: 12,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--primary)', fontWeight: 700, fontSize: '0.88rem' }}>
+            <Calendar size={16} />
+            <span>{t('periodFilterTitle')}:</span>
+          </div>
+          <PeriodFilterControl
+            selection={periodFilter}
+            customStart={periodStartDate}
+            customEnd={periodEndDate}
+            onSelectionChange={setPeriodFilter}
+            onCustomStartChange={setPeriodStartDate}
+            onCustomEndChange={setPeriodEndDate}
+            financialYears={latestFourFys}
+            allLabel={t('periodAll')}
+            byDateLabel={t('periodByDate')}
+            fromLabel={t('fyStartLabel')}
+            toLabel={t('fyEndLabel')}
           />
         </div>
+
+        <span className="type-caption" style={{ fontWeight: 600 }}>
+          {filterStart && filterEnd
+            ? `${formatDisplayDate(filterStart, language)} → ${formatDisplayDate(filterEnd, language)}`
+            : filterStart
+              ? `${formatDisplayDate(filterStart, language)} →`
+              : filterEnd
+                ? `→ ${formatDisplayDate(filterEnd, language)}`
+                : t('periodAll')}
+        </span>
       </div>
 
       {/* 4 Executive KPI Tiles */}
@@ -614,7 +578,7 @@ export default function ConsolidatedLedgerPage() {
                             [node.full_name]: !prev[node.full_name],
                           }))
                         }
-                        onHover={() => prefetchAccountStatement(node.full_name)}
+                        onHover={() => prefetchAccountStatement(node.full_name, filterStart, filterEnd)}
                         onSelect={() =>
                           handleOpenAccount(node.full_name, node.gujarati_name, node.balance, node.type)
                         }
@@ -642,19 +606,6 @@ export default function ConsolidatedLedgerPage() {
       {/* ═══════ VIEW 2: BALANCE SHEET ═══════ */}
       {viewMode === 'balance_sheet' && (
         <div className="page-stack">
-          <div className="mh-card no-print" style={{ padding: 12, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <Calendar size={16} color="var(--primary)" />
-              <span style={{ fontWeight: 600, fontSize: '0.88rem' }}>{t('asOfDate')}:</span>
-              <div style={{ minWidth: 164 }}>
-                <DatePicker compact value={balanceSheetDate} onChange={setBalanceSheetDate} />
-              </div>
-            </div>
-            <Button variant="secondary" size="sm" onClick={() => setBalanceSheetDate('2026-12-31')}>
-              {t('allTime')}
-            </Button>
-          </div>
-
           {bsQ.isLoading || !balanceSheet ? (
             <PageSkeleton cards={2} rows={6} />
           ) : (
@@ -737,37 +688,6 @@ export default function ConsolidatedLedgerPage() {
       {/* ═══════ VIEW 3: INCOME STATEMENT ═══════ */}
       {viewMode === 'income_statement' && (
         <div className="page-stack">
-          <div className="mh-card no-print" style={{ padding: 12, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-            <DateRange
-              startDate={incomeStartDate}
-              endDate={incomeEndDate}
-              onStartChange={setIncomeStartDate}
-              onEndChange={setIncomeEndDate}
-            />
-            <div style={{ display: 'flex', gap: 8 }}>
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() => {
-                  setIncomeStartDate('2025-11-01');
-                  setIncomeEndDate('2026-12-31');
-                }}
-              >
-                {t('allTime')}
-              </Button>
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() => {
-                  setIncomeStartDate('2026-04-01');
-                  setIncomeEndDate('2026-12-31');
-                }}
-              >
-                FY 26-27
-              </Button>
-            </div>
-          </div>
-
           {incQ.isLoading || !incomeStatement ? (
             <PageSkeleton cards={2} rows={6} />
           ) : (
@@ -846,197 +766,27 @@ export default function ConsolidatedLedgerPage() {
         onClose={handleCloseAccount}
       />
 
-      {/* CSV Upload Drawer with Live Preview */}
-      <Drawer
-        open={showUploadDrawer}
-        onClose={() => setShowUploadDrawer(false)}
-        title={t('uploadCsv')}
-        subtitle="type.csv + 1711.csv"
-        maxWidth={560}
-        footer={
-          <>
-            <Button variant="secondary" onClick={() => setShowUploadDrawer(false)}>
-              {t('close')}
-            </Button>
-            <Button
-              type="submit"
-              form="csv-upload-form"
-              variant="primary"
-              loading={uploadLoading}
-              disabled={!selectedFile}
-            >
-              {t('uploadCsv')}
-            </Button>
-          </>
-        }
-      >
-        <form id="csv-upload-form" onSubmit={handleCsvUpload} style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-          <div className="mh-field">
-            <label className="mh-label">Account Types CSV (type.csv)</label>
-            <input
-              type="file"
-              accept=".csv"
-              className="mh-input mh-input-lg"
-              onChange={(e) => setSelectedTypeFile(e.target.files?.[0] || null)}
-            />
-          </div>
+      {canUploadCsv && (
+        <CashbookCsvUploadDrawer open={showUploadDrawer} onClose={() => setShowUploadDrawer(false)} />
+      )}
 
-          <div className="mh-field">
-            <label className="mh-label">Transactions CSV (1711.csv) *</label>
-            <input
-              type="file"
-              accept=".csv"
-              className="mh-input mh-input-lg"
-              onChange={(e) => void parseCsvPreview(e.target.files?.[0] || null)}
-              required
-            />
-          </div>
-
-          {csvPreview && (
-            <div className="mh-card" style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-                <span style={{ fontWeight: 700, fontSize: '0.9rem' }}>{t('csvPreviewTitle')}</span>
-                <Badge tone={csvPreview.balanced ? 'income' : 'liability'}>
-                  {csvPreview.balanced ? t('balanced') : t('unbalanced')}
-                </Badge>
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 8 }}>
-                <div>
-                  <div className="type-caption">{t('csvTransactionsDetected')}</div>
-                  <div className="tabular-nums" style={{ fontWeight: 700 }}>{csvPreview.txCount}</div>
-                </div>
-                <div>
-                  <div className="type-caption">{t('debit')}</div>
-                  <div className="tabular-nums" style={{ fontWeight: 700 }}>{formatPaiseINR(csvPreview.debitPaise)}</div>
-                </div>
-                <div>
-                  <div className="type-caption">{t('credit')}</div>
-                  <div className="tabular-nums" style={{ fontWeight: 700 }}>{formatPaiseINR(csvPreview.creditPaise)}</div>
-                </div>
-              </div>
-              <div style={{ borderTop: '1px solid var(--border)', paddingTop: 8, display: 'flex', flexDirection: 'column', gap: 4 }}>
-                {csvPreview.sampleRows.map((row, idx) => (
-                  <div key={idx} style={{ display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: '0.78rem' }}>
-                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--text-secondary)' }}>
-                      {row.date} · {row.account} · {row.desc}
-                    </span>
-                    <span className="amt-cell" style={{ fontWeight: 600 }}>{formatPaiseINR(toPaise(row.amount))}</span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {uploadResult && (
-            <div className="mh-card" style={{ padding: 14, background: 'var(--income-tint)', color: 'var(--income)' }}>
-              <div style={{ fontWeight: 700 }}>{uploadResult.message}</div>
-              <div className="type-caption" style={{ color: 'inherit', marginTop: 4 }}>
-                {uploadResult.new_transactions_added} entries · {uploadResult.date_min} → {uploadResult.date_max}
-              </div>
-            </div>
-          )}
-        </form>
-      </Drawer>
-
-      {/* Manage Accounts Drawer */}
-      <Drawer
-        open={showManageAccounts}
-        onClose={() => {
-          setShowManageAccounts(false);
-          setEditingAccountId(null);
-        }}
-        title={t('manageAccounts')}
-        maxWidth={680}
-      >
-        {accountsListQ.isLoading ? (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            {Array.from({ length: 6 }).map((_, i) => (
-              <Skeleton key={i} height={48} />
-            ))}
-          </div>
-        ) : (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            {(accountsListQ.data || []).map((acc) => {
-              const isEditing = editingAccountId === acc.id;
-              return (
-                <div key={acc.id} className="mh-card" style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontWeight: 700, fontSize: '0.9rem' }}>{acc.full_name}</div>
-                      {!isEditing && (
-                        <div className="type-caption">
-                          {acc.gujarati_name || '—'} · {acc.business_stream || '—'}
-                        </div>
-                      )}
-                    </div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <Badge tone={accountTypeTone(acc.root_type)}>{acc.root_type}</Badge>
-                      {!isEditing && (
-                        <IconButton
-                          label={t('edit')}
-                          onClick={() => {
-                            setEditingAccountId(acc.id);
-                            setEditGujaratiName(acc.gujarati_name || '');
-                            setEditBusinessStream(acc.business_stream || '');
-                          }}
-                        >
-                          <Edit3 size={14} />
-                        </IconButton>
-                      )}
-                    </div>
-                  </div>
-
-                  {isEditing && (
-                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'flex-end' }}>
-                      <div style={{ flex: 1, minWidth: 160 }}>
-                        <Input label="Label" value={editGujaratiName} onChange={(e) => setEditGujaratiName(e.target.value)} />
-                      </div>
-                      <div style={{ flex: 1, minWidth: 160 }}>
-                        <Input label="Stream" value={editBusinessStream} onChange={(e) => setEditBusinessStream(e.target.value)} />
-                      </div>
-                      <Button
-                        variant="primary"
-                        size="sm"
-                        leftIcon={<Save size={14} />}
-                        loading={updateAccMut.isPending}
-                        onClick={async () => {
-                          await updateAccMut.mutateAsync({
-                            accountId: acc.id,
-                            gujarati_name: editGujaratiName,
-                            business_stream: editBusinessStream,
-                          });
-                          setEditingAccountId(null);
-                          showToast(t('save') + ' ✓');
-                        }}
-                      >
-                        {t('save')}
-                      </Button>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </Drawer>
-
-      {/* Typed Confirmation Dialog for Clear All */}
-      <ConfirmDialog
-        open={showResetDialog}
-        onClose={() => setShowResetDialog(false)}
-        onConfirm={handleResetAll}
-        title={t('clearAllData')}
-        description={`${t('clearAllPrompt')} ${t('deleteIrreversibleNote')}`}
-        confirmLabel={t('clearAllData')}
-        cancelLabel={t('cancel')}
-        confirmWord="RESET"
-        loading={resetLoading}
-      />
-
-      <LoadingOverlay
-        open={uploadLoading || resetLoading}
-        label={resetLoading ? t('clearingProgress') : t('uploadingProgress')}
-      />
+      {isAdmin && (
+        <>
+          <CashbookManageAccountsDrawer open={showManageAccounts} onClose={() => setShowManageAccounts(false)} />
+          <ConfirmDialog
+            open={showResetDialog}
+            onClose={() => setShowResetDialog(false)}
+            onConfirm={handleResetAll}
+            title={t('clearAllData')}
+            description={`${t('clearAllPrompt')} ${t('deleteIrreversibleNote')}`}
+            confirmLabel={t('clearAllData')}
+            cancelLabel={t('cancel')}
+            confirmWord="RESET"
+            loading={resetLoading}
+          />
+          <LoadingOverlay open={resetLoading} label={t('clearingProgress')} />
+        </>
+      )}
     </div>
   );
 }

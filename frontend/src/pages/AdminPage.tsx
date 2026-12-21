@@ -1,317 +1,354 @@
-import React, { useState } from 'react';
-import { Plus, Trash2, UserPlus, Users, Shield, Briefcase, Check } from 'lucide-react';
-import { authApi, businessApi, familyApi, formatApiError, type FamilyMember } from '../api';
+import { Suspense, lazy, useEffect, useMemo, useState } from 'react';
+import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import {
-  useFamilyMembersQuery,
-  useBusinessesQuery,
-  useUsersQuery,
-  useCreateFamilyMemberMutation,
-  useDeleteFamilyMemberMutation,
-} from '../hooks/useLedgerQueries';
-import { queryClient, queryKeys } from '../lib/queryClient';
-import { useToast } from '../context/ToastContext';
+  ArrowLeft,
+  Bell,
+  BookOpen,
+  Briefcase,
+  Calendar,
+  ChevronRight,
+  History,
+  LayoutDashboard,
+  ShieldAlert,
+  Users,
+  UserCog,
+  Wand2,
+} from 'lucide-react';
+import { useAuth } from '../context/AuthContext';
 import { useLanguage } from '../context/LanguageContext';
+import { useMediaQuery } from '../hooks/useMediaQuery';
+import {
+  useBusinessesQuery,
+  useFamilyMembersQuery,
+  useFinancialYearsQuery,
+  useUsersQuery,
+} from '../hooks/useLedgerQueries';
 import { Button } from '../components/ui/Button';
-import { Input, Select } from '../components/ui/FormControls';
-import { Avatar } from '../components/ui/Avatar';
-import { Badge } from '../components/ui/Badge';
-import { DropdownMenu } from '../components/ui/DropdownMenu';
-import { ConfirmDialog } from '../components/ui/ConfirmDialog';
+import EmptyState from '../components/ui/EmptyState';
 import { PageSkeleton } from '../components/ui/Skeleton';
 
-export default function AdminPage() {
-  const { showToast } = useToast();
-  const { t } = useLanguage();
+const AdminOverviewSection = lazy(() => import('../components/admin/AdminOverviewSection'));
+const AdminMembersSection = lazy(() => import('../components/admin/AdminMembersSection'));
+const AdminBusinessesSection = lazy(() => import('../components/admin/AdminBusinessesSection'));
+const AdminUsersSection = lazy(() => import('../components/admin/AdminUsersSection'));
+const AdminFinancialYearsSection = lazy(() => import('../components/admin/AdminFinancialYearsSection'));
+const AdminAuditLogSection = lazy(() => import('../components/admin/AdminAuditLogSection'));
+const AdminAutoRulesSection = lazy(() =>
+  import('../components/admin/AdminOpsSections').then((m) => ({ default: m.AdminAutoRulesSection }))
+);
+const AdminNotificationsSection = lazy(() =>
+  import('../components/admin/AdminOpsSections').then((m) => ({ default: m.AdminNotificationsSection }))
+);
+const AdminCashbookToolsSection = lazy(() =>
+  import('../components/admin/AdminOpsSections').then((m) => ({ default: m.AdminCashbookToolsSection }))
+);
 
+type AdminSectionKey =
+  | 'overview'
+  | 'members'
+  | 'businesses'
+  | 'users'
+  | 'years'
+  | 'rules'
+  | 'notifications'
+  | 'cashbook'
+  | 'audit';
+
+const VALID_SECTIONS = new Set<AdminSectionKey>([
+  'overview',
+  'members',
+  'businesses',
+  'users',
+  'years',
+  'rules',
+  'notifications',
+  'cashbook',
+  'audit',
+]);
+
+export default function AdminPage() {
+  const { isAdmin } = useAuth();
+  const { t } = useLanguage();
+  const isMobile = useMediaQuery('(max-width: 767px)');
+  const navigate = useNavigate();
+  const location = useLocation();
+  const { section: routeSection } = useParams<{ section?: string }>();
+
+  const baseAdminPath = location.pathname.startsWith('/admin') ? '/admin' : '/dashboard/admin';
+  const hasExplicitSection = Boolean(routeSection && VALID_SECTIONS.has(routeSection as AdminSectionKey));
+  const activeSection: AdminSectionKey = hasExplicitSection
+    ? (routeSection as AdminSectionKey)
+    : 'overview';
+
+  // Quick-add triggers forwarded from Overview quick buttons
+  const [quickAddTarget, setQuickAddTarget] = useState<'members' | 'businesses' | 'users' | null>(null);
+  const [triggerNonce, setTriggerNonce] = useState(0);
+
+  // Lightweight cached counts for sub-nav badges (only queried for admins)
   const membersQ = useFamilyMembersQuery();
   const businessesQ = useBusinessesQuery();
-  const usersQ = useUsersQuery();
+  const usersQ = useUsersQuery(isAdmin);
+  const yearsQ = useFinancialYearsQuery();
 
-  const members = membersQ.data || [];
-  const businesses = businessesQ.data || [];
-  const users = usersQ.data || [];
+  const navItems = useMemo(
+    () => [
+      {
+        key: 'overview' as AdminSectionKey,
+        label: t('adminSectionOverview'),
+        desc: t('adminModuleDesc'),
+        icon: LayoutDashboard,
+      },
+      {
+        key: 'members' as AdminSectionKey,
+        label: t('adminSectionMembers'),
+        desc: t('syncedAndManualSubtitle'),
+        icon: Users,
+        count: membersQ.data?.length,
+      },
+      {
+        key: 'businesses' as AdminSectionKey,
+        label: t('adminSectionBusinesses'),
+        desc: t('businessPortalSubtitle'),
+        icon: Briefcase,
+        count: businessesQ.data?.filter((b) => !b.is_archived).length,
+      },
+      {
+        key: 'users' as AdminSectionKey,
+        label: t('adminSectionUsers'),
+        desc: t('adminPermissionsTitle'),
+        icon: UserCog,
+        count: usersQ.data?.length,
+      },
+      {
+        key: 'years' as AdminSectionKey,
+        label: t('adminSectionYears'),
+        desc: t('adminFyTwelveMonthHint'),
+        icon: Calendar,
+        count: yearsQ.data?.length,
+      },
+      {
+        key: 'rules' as AdminSectionKey,
+        label: t('adminSectionRules'),
+        desc: t('bhegaKharchSubtitle'),
+        icon: Wand2,
+      },
+      {
+        key: 'notifications' as AdminSectionKey,
+        label: t('adminSectionNotifications'),
+        desc: t('notificationsTitle'),
+        icon: Bell,
+      },
+      {
+        key: 'cashbook' as AdminSectionKey,
+        label: t('adminSectionCashbook'),
+        desc: t('uploadCsv'),
+        icon: BookOpen,
+      },
+      {
+        key: 'audit' as AdminSectionKey,
+        label: t('adminSectionAudit'),
+        desc: t('adminRecentActivity'),
+        icon: History,
+      },
+    ],
+    [t, membersQ.data?.length, businessesQ.data, usersQ.data?.length, yearsQ.data?.length]
+  );
 
-  const createMemberMut = useCreateFamilyMemberMutation();
-  const deleteMemberMut = useDeleteFamilyMemberMutation();
+  useEffect(() => {
+    if (isAdmin && routeSection && !VALID_SECTIONS.has(routeSection as AdminSectionKey)) {
+      navigate(baseAdminPath, { replace: true });
+    }
+  }, [isAdmin, routeSection, baseAdminPath, navigate]);
 
-  const [newMemberName, setNewMemberName] = useState('');
-  const [newMemberManagerIds, setNewMemberManagerIds] = useState<number[]>([]);
-  const [confirmDeleteMember, setConfirmDeleteMember] = useState<FamilyMember | null>(null);
+  // Enforce Admin Access UI guard cleanly
+  if (!isAdmin) {
+    return (
+      <div className="admin-console-wrap animate-fade-in">
+        <div className="admin-card" style={{ padding: 32 }}>
+          <EmptyState
+            icon={ShieldAlert}
+            message={`${t('adminNoAccessTitle')} — ${t('adminNoAccessDesc')}`}
+            actionLabel={t('navHome')}
+            onAction={() => navigate('/dashboard')}
+          />
+        </div>
+      </div>
+    );
+  }
 
-  const [username, setUsername] = useState('');
-  const [password, setPassword] = useState('');
-  const [role, setRole] = useState<'admin' | 'member'>('member');
-  const [regLoading, setRegLoading] = useState(false);
+  const goToSection = (sec: string) => {
+    navigate(sec === 'overview' ? baseAdminPath : `${baseAdminPath}/${sec}`);
+  };
 
-  const handleAddMember = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newMemberName.trim()) return;
-    try {
-      const created = await createMemberMut.mutateAsync({
-        name: newMemberName.trim(),
-        allowed_user_ids: newMemberManagerIds,
-      });
-      setNewMemberName('');
-      setNewMemberManagerIds([]);
-      showToast(`${created.name} ${t('savedLabel')}`);
-    } catch (err: any) {
-      showToast(formatApiError(err, t), 'error');
+  const handleQuickAdd = (target: 'members' | 'businesses' | 'users') => {
+    setQuickAddTarget(target);
+    setTriggerNonce((n) => n + 1);
+    navigate(`${baseAdminPath}/${target}`);
+  };
+
+  const renderSection = () => {
+    switch (activeSection) {
+      case 'overview':
+        return <AdminOverviewSection onNavigateSection={goToSection} onQuickAdd={handleQuickAdd} />;
+      case 'members':
+        return <AdminMembersSection openAddTrigger={quickAddTarget === 'members' ? triggerNonce : 0} />;
+      case 'businesses':
+        return <AdminBusinessesSection openAddTrigger={quickAddTarget === 'businesses' ? triggerNonce : 0} />;
+      case 'users':
+        return <AdminUsersSection openAddTrigger={quickAddTarget === 'users' ? triggerNonce : 0} />;
+      case 'years':
+        return <AdminFinancialYearsSection />;
+      case 'rules':
+        return <AdminAutoRulesSection onOpenMembers={() => goToSection('members')} />;
+      case 'notifications':
+        return <AdminNotificationsSection />;
+      case 'cashbook':
+        return <AdminCashbookToolsSection />;
+      case 'audit':
+        return <AdminAuditLogSection />;
+      default:
+        return null;
     }
   };
 
-  const handleConfirmDeleteMember = async () => {
-    if (!confirmDeleteMember) return;
-    const targetName = confirmDeleteMember.name;
-    try {
-      await deleteMemberMut.mutateAsync(confirmDeleteMember.id);
-      setConfirmDeleteMember(null);
-      showToast(`${targetName} — ${t('delete')}`);
-    } catch (err: any) {
-      showToast(formatApiError(err, t), 'error');
-    }
-  };
-
-  const handleRegisterUser = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!username.trim() || !password.trim()) return;
-    setRegLoading(true);
-    try {
-      const created = await authApi.register(username.trim(), password.trim(), role);
-      queryClient.setQueryData(queryKeys.users, (old: any) => [...(old || []), created]);
-      setUsername('');
-      setPassword('');
-      setRole('member');
-      showToast(`${created.username} ${t('savedLabel')}`);
-    } catch (err: any) {
-      showToast(formatApiError(err, t), 'error');
-    } finally {
-      setRegLoading(false);
-    }
-  };
-
-  const toggleFamilyAccess = async (member: FamilyMember, userId: number) => {
-    const current = member.allowed_user_ids || [];
-    const nextIds = current.includes(userId)
-      ? current.filter((id) => id !== userId)
-      : [...current, userId];
-    try {
-      await familyApi.updateAccess(member.id, nextIds);
-      queryClient.setQueryData<FamilyMember[]>(queryKeys.familyMembers, (old) =>
-        (old || []).map((m) => (m.id === member.id ? { ...m, allowed_user_ids: nextIds } : m))
+  // Mobile (< 768px): clean index page at /admin, full-page with Back button inside a section
+  if (isMobile) {
+    if (!hasExplicitSection) {
+      return (
+        <div className="admin-console-wrap animate-fade-in">
+          <div>
+            <h1 className="type-h1">{t('navAdmin')}</h1>
+            <p className="admin-section-desc">{t('adminModuleDesc')}</p>
+          </div>
+          <div className="admin-mobile-list">
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  className="admin-mobile-row"
+                  onClick={() => navigate(`${baseAdminPath}/${item.key}`)}
+                >
+                  <div
+                    style={{
+                      width: 38,
+                      height: 38,
+                      borderRadius: 'var(--radius-md)',
+                      background: 'var(--bg-subtle)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      flexShrink: 0,
+                    }}
+                  >
+                    <Icon size={20} strokeWidth={1.75} color="var(--gold)" />
+                  </div>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ fontWeight: 700, fontSize: '0.94rem', color: 'var(--text-primary)' }}>
+                      {item.label}
+                    </div>
+                    <div className="type-caption" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {item.desc}
+                    </div>
+                  </div>
+                  {item.count !== undefined && (
+                    <span className="admin-subnav-count">{item.count}</span>
+                  )}
+                  <ChevronRight size={18} color="var(--text-muted)" />
+                </button>
+              );
+            })}
+          </div>
+        </div>
       );
-      showToast(`${member.name} — ${t('savedLabel')}`);
-    } catch (err: any) {
-      showToast(formatApiError(err, t), 'error');
     }
-  };
 
-  const handleManagerChange = async (bizId: number, val: string) => {
-    const managerId = val ? parseInt(val, 10) : null;
-    try {
-      const updated = await businessApi.updateManager(bizId, managerId);
-      queryClient.setQueryData(queryKeys.businesses, (old: any) =>
-        (old || []).map((b: any) => (b.id === bizId ? updated : b))
-      );
-      showToast(`${updated.name} — ${t('savedLabel')}`);
-    } catch (err: any) {
-      showToast(formatApiError(err, t), 'error');
-    }
-  };
-
-  if (membersQ.isLoading && businessesQ.isLoading) {
-    return <PageSkeleton cards={3} rows={6} />;
+    return (
+      <div className="admin-console-wrap animate-fade-in">
+        <div>
+          <Button
+            variant="ghost"
+            size="sm"
+            leftIcon={<ArrowLeft size={16} />}
+            onClick={() => navigate(baseAdminPath)}
+          >
+            {t('navAdmin')}
+          </Button>
+        </div>
+        <Suspense fallback={<PageSkeleton cards={2} rows={5} />}>
+          {renderSection()}
+        </Suspense>
+      </div>
+    );
   }
 
   return (
-    <div className="page-stack animate-fade-in">
+    <div className="admin-console-wrap animate-fade-in">
       <div>
-        <h1 className="type-h1" style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <Shield size={22} color="var(--gold)" />
-          <span>{t('navAdmin')}</span>
-        </h1>
-        <p className="type-caption">{t('adminModuleDesc')}</p>
+        <h1 className="type-h1">{t('navAdmin')}</h1>
+        <p className="admin-section-desc">{t('adminModuleDesc')}</p>
       </div>
 
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 340px), 1fr))',
-          gap: 18,
-          alignItems: 'start',
-        }}
-      >
-        {/* Panel 1: Family Members & Permissions */}
-        <section className="mh-card" style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 18 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <Users size={18} color="var(--gold)" />
-            <h2 className="type-h2">{t('navFamily')} ({members.length})</h2>
-          </div>
-
-          <form onSubmit={handleAddMember} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <Input
-              label={t('registeredMembers')}
-              value={newMemberName}
-              onChange={(e) => setNewMemberName(e.target.value)}
-              placeholder="e.g. Jayeshbhai"
-              required
-            />
-
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-              {users.map((u) => {
-                const active = newMemberManagerIds.includes(u.id);
-                return (
-                  <button
-                    key={u.id}
-                    type="button"
-                    onClick={() =>
-                      setNewMemberManagerIds((prev) =>
-                        prev.includes(u.id) ? prev.filter((id) => id !== u.id) : [...prev, u.id]
-                      )
-                    }
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 5,
-                      padding: '5px 10px',
-                      borderRadius: 'var(--radius-full)',
-                      border: `1px solid ${active ? 'var(--gold-border)' : 'var(--border)'}`,
-                      background: active ? 'var(--gold-tint)' : 'var(--bg-subtle)',
-                      color: active ? 'var(--text-primary)' : 'var(--text-muted)',
-                      fontSize: '0.8rem',
-                      fontWeight: 600,
-                      cursor: 'pointer',
-                    }}
-                  >
-                    {active && <Check size={12} />}
-                    <span>{u.username}</span>
-                  </button>
-                );
-              })}
-            </div>
-
-            <Button type="submit" variant="primary" leftIcon={<Plus size={15} />} loading={createMemberMut.isPending}>
-              {t('save')}
-            </Button>
-          </form>
-
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            {members.map((m) => (
-              <div key={m.id} className="mh-card" style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                    <Avatar name={m.name} size={30} tone="ink" />
-                    <span style={{ fontWeight: 700 }}>{m.name}</span>
-                  </div>
-                  <DropdownMenu
-                    items={[
-                      {
-                        label: t('delete'),
-                        icon: <Trash2 size={14} />,
-                        danger: true,
-                        onClick: () => setConfirmDeleteMember(m),
-                      },
-                    ]}
-                  />
-                </div>
-
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                  {users.map((u) => {
-                    const allowed = (m.allowed_user_ids || []).includes(u.id);
-                    return (
-                      <button
-                        key={u.id}
-                        type="button"
-                        onClick={() => toggleFamilyAccess(m, u.id)}
-                        style={{
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: 4,
-                          padding: '3px 9px',
-                          borderRadius: 'var(--radius-full)',
-                          border: `1px solid ${allowed ? 'var(--gold-border)' : 'var(--border)'}`,
-                          background: allowed ? 'var(--gold-tint)' : 'transparent',
-                          color: allowed ? 'var(--text-primary)' : 'var(--text-muted)',
-                          fontSize: '0.75rem',
-                          fontWeight: 600,
-                          cursor: 'pointer',
-                        }}
-                      >
-                        {allowed && <Check size={11} />}
-                        <span>{u.username}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            ))}
-          </div>
-        </section>
-
-        {/* Panel 2: Register User Account */}
-        <section className="mh-card" style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 16 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <UserPlus size={18} color="var(--asset)" />
-            <h2 className="type-h2">{t('username')} · {users.length}</h2>
-          </div>
-
-          <form onSubmit={handleRegisterUser} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <Input label={t('username')} value={username} onChange={(e) => setUsername(e.target.value)} required />
-            <Input label={t('password')} type="password" value={password} onChange={(e) => setPassword(e.target.value)} required />
-            <Select label={t('accountType')} value={role} onChange={(e) => setRole(e.target.value as any)}>
-              <option value="member">{t('roleMember')}</option>
-              <option value="admin">{t('roleAdmin')}</option>
-            </Select>
-            <Button type="submit" variant="primary" leftIcon={<Shield size={15} />} loading={regLoading}>
-              {t('save')}
-            </Button>
-          </form>
-
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, paddingTop: 8, borderTop: '1px solid var(--border)' }}>
-            {users.map((u) => (
-              <Badge key={u.id} tone={u.role === 'admin' ? 'gold' : 'neutral'}>
-                {u.username} · {u.role === 'admin' ? t('roleAdmin') : t('roleMember')}
-              </Badge>
-            ))}
-          </div>
-        </section>
-
-        {/* Panel 3: Business Operators */}
-        <section className="mh-card" style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 14 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <Briefcase size={18} color="var(--income)" />
-            <h2 className="type-h2">{t('operator')} ({businesses.length})</h2>
-          </div>
-
-          {businesses.map((biz) => (
-            <div key={biz.id} className="mh-card" style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
-              <div style={{ fontWeight: 700 }}>{biz.name}</div>
-              <Select value={biz.manager_id || ''} onChange={(e) => handleManagerChange(biz.id, e.target.value)}>
-                <option value="">{t('allMembers')}</option>
-                {users.map((u) => (
-                  <option key={u.id} value={u.id}>
-                    {u.username}
-                  </option>
-                ))}
-              </Select>
-            </div>
-          ))}
-        </section>
+      {/* Tablet (768-1023px): Horizontal Scrollable Sub-Nav */}
+      <div className="admin-tablet-tabs" role="tablist" aria-label={t('navAdmin')}>
+        {navItems.map((item) => {
+          const Icon = item.icon;
+          const active = activeSection === item.key;
+          return (
+            <button
+              key={item.key}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              className={`admin-subnav-item ${active ? 'active' : ''}`}
+              style={{ flexShrink: 0 }}
+              onClick={() => goToSection(item.key)}
+            >
+              <span className="admin-subnav-label">
+                <Icon size={18} strokeWidth={1.75} />
+                <span>{item.label}</span>
+              </span>
+              {item.count !== undefined && (
+                <span className="admin-subnav-count">{item.count}</span>
+              )}
+            </button>
+          );
+        })}
       </div>
 
-      <ConfirmDialog
-        open={Boolean(confirmDeleteMember)}
-        onClose={() => setConfirmDeleteMember(null)}
-        onConfirm={handleConfirmDeleteMember}
-        title={`${t('deleteEntryTitle')} ${confirmDeleteMember?.name || ''}`}
-        description={
-          confirmDeleteMember
-            ? `${t('deleteMemberDescPrefix')} "${confirmDeleteMember.name}"? ${t('deleteIrreversibleNote')}`
-            : t('deleteIrreversibleNote')
-        }
-        confirmLabel={t('delete')}
-        cancelLabel={t('cancel')}
-        loading={deleteMemberMut.isPending}
-      />
+      {/* Desktop (>= 1024px): Sticky Left Sub-Nav (240px) + Content Pane */}
+      <div className="admin-pane-grid">
+        <aside className="admin-subnav" aria-label={t('navAdmin')}>
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const active = activeSection === item.key;
+            return (
+              <button
+                key={item.key}
+                type="button"
+                aria-current={active ? 'page' : undefined}
+                className={`admin-subnav-item ${active ? 'active' : ''}`}
+                onClick={() => goToSection(item.key)}
+              >
+                <span className="admin-subnav-label">
+                  <Icon size={20} strokeWidth={1.75} />
+                  <span>{item.label}</span>
+                </span>
+                {item.count !== undefined && (
+                  <span className="admin-subnav-count">{item.count}</span>
+                )}
+              </button>
+            );
+          })}
+        </aside>
+
+        <main className="admin-content-pane">
+          <Suspense fallback={<PageSkeleton cards={3} rows={6} />}>
+            {renderSection()}
+          </Suspense>
+        </main>
+      </div>
     </div>
   );
 }
