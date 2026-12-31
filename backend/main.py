@@ -17,10 +17,13 @@ from database import engine, Base, get_db
 # Lifespan manager to handle database startup seeding
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Create tables
-    Base.metadata.create_all(bind=engine)
-
-    # Ensure performance indexes exist on existing tables (idempotent)
+    dialect = engine.dialect.name
+    required_tables = {
+        "users", "family_members", "notifications", "family_expenses",
+        "businesses", "business_records", "business_investments",
+        "consolidated_transactions", "consolidated_splits", "consolidated_accounts",
+        "financial_years", "audit_logs",
+    }
     index_ddl = [
         "CREATE INDEX IF NOT EXISTS ix_family_expense_member_id ON family_expenses (family_member_id)",
         "CREATE INDEX IF NOT EXISTS ix_family_expense_date ON family_expenses (date)",
@@ -37,106 +40,157 @@ async def lifespan(app: FastAPI):
         "CREATE INDEX IF NOT EXISTS ix_notifications_user_read ON notifications (user_id, is_read, created_at)",
         "CREATE INDEX IF NOT EXISTS ix_financial_years_start_date ON financial_years (start_date)",
         "CREATE INDEX IF NOT EXISTS ix_audit_logs_created_at ON audit_logs (created_at)",
+        "CREATE INDEX IF NOT EXISTS ix_consolidated_tx_created_at ON consolidated_transactions (created_at)",
+        "CREATE INDEX IF NOT EXISTS ix_users_role_active ON users (role, is_active)",
+        "CREATE INDEX IF NOT EXISTS ix_businesses_mgr_archived ON businesses (manager_id, is_archived)",
     ]
-    with engine.begin() as conn:
-        for stmt in index_ddl:
-            try:
-                conn.execute(text(stmt))
-            except Exception as idx_err:
-                print(f"Index DDL skipped ({stmt}): {idx_err}")
 
-        # Idempotent column additions (PostgreSQL & SQLite compatible)
+    needs_ddl = True
+    has_users = False
+    has_fys = False
+
+    if dialect != "sqlite":
         try:
-            dialect = engine.dialect.name
+            with engine.connect() as conn:
+                check_row = conn.execute(text("""
+                    SELECT
+                        (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='public' AND table_name = ANY(:tbls)) AS tbl_cnt,
+                        (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema='public' AND (
+                            (table_name='family_members' AND column_name IN ('cashbook_accounts','mention_keywords','avatar_color','is_active','expense_notify_user_ids')) OR
+                            (table_name='users' AND column_name IN ('display_name','is_active','can_upload_csv','last_active_at')) OR
+                            (table_name='businesses' AND column_name='is_archived') OR
+                            (table_name='financial_years' AND column_name IN ('is_locked','is_default'))
+                        )) AS col_cnt,
+                        (SELECT COUNT(*) FROM pg_indexes WHERE schemaname='public' AND indexname = ANY(:idxs)) AS idx_cnt,
+                        (SELECT EXISTS(SELECT 1 FROM users)) AS has_u,
+                        (SELECT EXISTS(SELECT 1 FROM financial_years)) AS has_fy
+                """), {
+                    "tbls": list(required_tables),
+                    "idxs": [
+                        "ix_family_expense_member_id", "ix_family_expense_date", "ix_family_expense_member_date",
+                        "ix_biz_record_biz_id", "ix_biz_record_date", "ix_biz_record_biz_date",
+                        "ix_biz_inv_biz_id", "ix_biz_inv_biz_date", "ix_consolidated_tx_date_id",
+                        "ix_consolidated_tx_fy_date", "ix_consolidated_split_tx_id", "ix_consolidated_split_acc_type",
+                        "ix_notifications_user_read", "ix_financial_years_start_date", "ix_audit_logs_created_at",
+                        "ix_consolidated_tx_created_at", "ix_users_role_active", "ix_businesses_mgr_archived",
+                    ],
+                }).first()
+                if check_row and check_row[0] >= len(required_tables) and check_row[1] >= 12 and check_row[2] >= 18:
+                    needs_ddl = False
+                    has_users = bool(check_row[3])
+                    has_fys = bool(check_row[4])
+        except Exception:
+            needs_ddl = True
+
+    if needs_ddl:
+        # Create tables
+        Base.metadata.create_all(bind=engine)
+
+        # Ensure performance indexes & column migrations exist on existing tables (idempotent)
+        with engine.begin() as conn:
             if dialect == "sqlite":
-                fm_cols = {r[1] for r in conn.execute(text("PRAGMA table_info(family_members)")).fetchall()}
-                if "cashbook_accounts" not in fm_cols:
-                    conn.execute(text("ALTER TABLE family_members ADD COLUMN cashbook_accounts TEXT NOT NULL DEFAULT '[]'"))
-                if "mention_keywords" not in fm_cols:
-                    conn.execute(text("ALTER TABLE family_members ADD COLUMN mention_keywords TEXT NOT NULL DEFAULT '[]'"))
-                if "avatar_color" not in fm_cols:
-                    conn.execute(text("ALTER TABLE family_members ADD COLUMN avatar_color TEXT"))
-                if "is_active" not in fm_cols:
-                    conn.execute(text("ALTER TABLE family_members ADD COLUMN is_active BOOLEAN NOT NULL DEFAULT 1"))
-                if "expense_notify_user_ids" not in fm_cols:
-                    conn.execute(text("ALTER TABLE family_members ADD COLUMN expense_notify_user_ids TEXT NOT NULL DEFAULT '[]'"))
+                for stmt in index_ddl:
+                    try:
+                        conn.execute(text(stmt))
+                    except Exception as idx_err:
+                        print(f"Index DDL skipped ({stmt}): {idx_err}")
+                try:
+                    fm_cols = {r[1] for r in conn.execute(text("PRAGMA table_info(family_members)")).fetchall()}
+                    if "cashbook_accounts" not in fm_cols:
+                        conn.execute(text("ALTER TABLE family_members ADD COLUMN cashbook_accounts TEXT NOT NULL DEFAULT '[]'"))
+                    if "mention_keywords" not in fm_cols:
+                        conn.execute(text("ALTER TABLE family_members ADD COLUMN mention_keywords TEXT NOT NULL DEFAULT '[]'"))
+                    if "avatar_color" not in fm_cols:
+                        conn.execute(text("ALTER TABLE family_members ADD COLUMN avatar_color TEXT"))
+                    if "is_active" not in fm_cols:
+                        conn.execute(text("ALTER TABLE family_members ADD COLUMN is_active BOOLEAN NOT NULL DEFAULT 1"))
+                    if "expense_notify_user_ids" not in fm_cols:
+                        conn.execute(text("ALTER TABLE family_members ADD COLUMN expense_notify_user_ids TEXT NOT NULL DEFAULT '[]'"))
 
-                u_cols = {r[1] for r in conn.execute(text("PRAGMA table_info(users)")).fetchall()}
-                if "display_name" not in u_cols:
-                    conn.execute(text("ALTER TABLE users ADD COLUMN display_name TEXT"))
-                if "is_active" not in u_cols:
-                    conn.execute(text("ALTER TABLE users ADD COLUMN is_active BOOLEAN NOT NULL DEFAULT 1"))
-                if "can_upload_csv" not in u_cols:
-                    conn.execute(text("ALTER TABLE users ADD COLUMN can_upload_csv BOOLEAN NOT NULL DEFAULT 0"))
-                if "last_active_at" not in u_cols:
-                    conn.execute(text("ALTER TABLE users ADD COLUMN last_active_at DATETIME"))
+                    u_cols = {r[1] for r in conn.execute(text("PRAGMA table_info(users)")).fetchall()}
+                    if "display_name" not in u_cols:
+                        conn.execute(text("ALTER TABLE users ADD COLUMN display_name TEXT"))
+                    if "is_active" not in u_cols:
+                        conn.execute(text("ALTER TABLE users ADD COLUMN is_active BOOLEAN NOT NULL DEFAULT 1"))
+                    if "can_upload_csv" not in u_cols:
+                        conn.execute(text("ALTER TABLE users ADD COLUMN can_upload_csv BOOLEAN NOT NULL DEFAULT 0"))
+                    if "last_active_at" not in u_cols:
+                        conn.execute(text("ALTER TABLE users ADD COLUMN last_active_at DATETIME"))
 
-                b_cols = {r[1] for r in conn.execute(text("PRAGMA table_info(businesses)")).fetchall()}
-                if "is_archived" not in b_cols:
-                    conn.execute(text("ALTER TABLE businesses ADD COLUMN is_archived BOOLEAN NOT NULL DEFAULT 0"))
+                    b_cols = {r[1] for r in conn.execute(text("PRAGMA table_info(businesses)")).fetchall()}
+                    if "is_archived" not in b_cols:
+                        conn.execute(text("ALTER TABLE businesses ADD COLUMN is_archived BOOLEAN NOT NULL DEFAULT 0"))
 
-                fy_cols = {r[1] for r in conn.execute(text("PRAGMA table_info(financial_years)")).fetchall()}
-                if "is_locked" not in fy_cols:
-                    conn.execute(text("ALTER TABLE financial_years ADD COLUMN is_locked BOOLEAN NOT NULL DEFAULT 0"))
-                if "is_default" not in fy_cols:
-                    conn.execute(text("ALTER TABLE financial_years ADD COLUMN is_default BOOLEAN NOT NULL DEFAULT 0"))
+                    fy_cols = {r[1] for r in conn.execute(text("PRAGMA table_info(financial_years)")).fetchall()}
+                    if "is_locked" not in fy_cols:
+                        conn.execute(text("ALTER TABLE financial_years ADD COLUMN is_locked BOOLEAN NOT NULL DEFAULT 0"))
+                    if "is_default" not in fy_cols:
+                        conn.execute(text("ALTER TABLE financial_years ADD COLUMN is_default BOOLEAN NOT NULL DEFAULT 0"))
+                except Exception as col_err:
+                    print(f"Column migration note: {col_err}")
             else:
-                conn.execute(text("ALTER TABLE family_members ADD COLUMN IF NOT EXISTS cashbook_accounts JSONB NOT NULL DEFAULT '[]'::jsonb"))
-                conn.execute(text("ALTER TABLE family_members ADD COLUMN IF NOT EXISTS mention_keywords JSONB NOT NULL DEFAULT '[]'::jsonb"))
-                conn.execute(text("ALTER TABLE family_members ADD COLUMN IF NOT EXISTS avatar_color TEXT"))
-                conn.execute(text("ALTER TABLE family_members ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE"))
-                conn.execute(text("ALTER TABLE family_members ADD COLUMN IF NOT EXISTS expense_notify_user_ids JSONB NOT NULL DEFAULT '[]'::jsonb"))
-                conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS display_name TEXT"))
-                conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE"))
-                conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS can_upload_csv BOOLEAN NOT NULL DEFAULT FALSE"))
-                conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_active_at TIMESTAMP"))
-                conn.execute(text("ALTER TABLE businesses ADD COLUMN IF NOT EXISTS is_archived BOOLEAN NOT NULL DEFAULT FALSE"))
-                conn.execute(text("ALTER TABLE financial_years ADD COLUMN IF NOT EXISTS is_locked BOOLEAN NOT NULL DEFAULT FALSE"))
-                conn.execute(text("ALTER TABLE financial_years ADD COLUMN IF NOT EXISTS is_default BOOLEAN NOT NULL DEFAULT FALSE"))
-        except Exception as col_err:
-            print(f"Column migration note: {col_err}")
-    
-    # Initialize first admin if database is empty and credentials are provided
-    db = next(get_db())
-    try:
-        if db.query(models.User).count() == 0:
-            import os
-            import auth
-            first_admin_user = os.getenv("FIRST_ADMIN_USER")
-            first_admin_pwd = os.getenv("FIRST_ADMIN_PASSWORD")
-            
-            if first_admin_user and first_admin_pwd:
-                admin_user = models.User(
-                    username=first_admin_user,
-                    hashed_password=auth.get_password_hash(first_admin_pwd),
-                    role="admin"
+                pg_ddl = ";\n".join(
+                    index_ddl
+                    + [
+                        "ALTER TABLE family_members ADD COLUMN IF NOT EXISTS cashbook_accounts JSONB NOT NULL DEFAULT '[]'::jsonb",
+                        "ALTER TABLE family_members ADD COLUMN IF NOT EXISTS mention_keywords JSONB NOT NULL DEFAULT '[]'::jsonb",
+                        "ALTER TABLE family_members ADD COLUMN IF NOT EXISTS avatar_color TEXT",
+                        "ALTER TABLE family_members ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE",
+                        "ALTER TABLE family_members ADD COLUMN IF NOT EXISTS expense_notify_user_ids JSONB NOT NULL DEFAULT '[]'::jsonb",
+                        "ALTER TABLE users ADD COLUMN IF NOT EXISTS display_name TEXT",
+                        "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE",
+                        "ALTER TABLE users ADD COLUMN IF NOT EXISTS can_upload_csv BOOLEAN NOT NULL DEFAULT FALSE",
+                        "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_active_at TIMESTAMP",
+                        "ALTER TABLE businesses ADD COLUMN IF NOT EXISTS is_archived BOOLEAN NOT NULL DEFAULT FALSE",
+                        "ALTER TABLE financial_years ADD COLUMN IF NOT EXISTS is_locked BOOLEAN NOT NULL DEFAULT FALSE",
+                        "ALTER TABLE financial_years ADD COLUMN IF NOT EXISTS is_default BOOLEAN NOT NULL DEFAULT FALSE",
+                    ]
                 )
-                db.add(admin_user)
-                db.commit()
-                print(f"Created initial admin user: {first_admin_user}")
-            else:
-                print("No users found. To create an initial admin, set FIRST_ADMIN_USER and FIRST_ADMIN_PASSWORD in .env")
+                try:
+                    conn.execute(text(pg_ddl))
+                except Exception as ddl_err:
+                    print(f"Batched DDL note: {ddl_err}")
 
-        # Seed default 4 latest Indian Financial Years once if financial_years table is empty
-        if db.query(models.FinancialYear).count() == 0:
-            import datetime as dt_mod
-            today = dt_mod.date.today()
-            cur_fy_start_year = today.year if today.month >= 4 else today.year - 1
-            for offset in range(4):
-                y = cur_fy_start_year - offset
-                db.add(
-                    models.FinancialYear(
-                        label=f"FY {y}-{str(y + 1)[-2:]}",
-                        start_date=dt_mod.date(y, 4, 1),
-                        end_date=dt_mod.date(y + 1, 3, 31),
+    if needs_ddl or not has_users or not has_fys:
+        # Initialize first admin / seed financial years if empty
+        db = next(get_db())
+        try:
+            if not has_users and db.query(models.User.id).limit(1).first() is None:
+                import os
+                import auth
+                first_admin_user = os.getenv("FIRST_ADMIN_USER")
+                first_admin_pwd = os.getenv("FIRST_ADMIN_PASSWORD")
+                if first_admin_user and first_admin_pwd:
+                    admin_user = models.User(
+                        username=first_admin_user,
+                        hashed_password=auth.get_password_hash(first_admin_pwd),
+                        role="admin"
                     )
-                )
-            db.commit()
-    except Exception as e:
-        print("Error during initial admin setup:", e)
-        db.rollback()
-    finally:
-        db.close()
+                    db.add(admin_user)
+                    db.commit()
+                    print(f"Created initial admin user: {first_admin_user}")
+                else:
+                    print("No users found. To create an initial admin, set FIRST_ADMIN_USER and FIRST_ADMIN_PASSWORD in .env")
+
+            if not has_fys and db.query(models.FinancialYear.id).limit(1).first() is None:
+                import datetime as dt_mod
+                today = dt_mod.date.today()
+                cur_fy_start_year = today.year if today.month >= 4 else today.year - 1
+                for offset in range(4):
+                    y = cur_fy_start_year - offset
+                    db.add(
+                        models.FinancialYear(
+                            label=f"FY {y}-{str(y + 1)[-2:]}",
+                            start_date=dt_mod.date(y, 4, 1),
+                            end_date=dt_mod.date(y + 1, 3, 31),
+                        )
+                    )
+                db.commit()
+        except Exception as e:
+            print("Error during initial admin setup:", e)
+            db.rollback()
+        finally:
+            db.close()
     yield
 
 app = FastAPI(
@@ -206,7 +260,7 @@ def login_user(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = D
     import datetime as dt_mod
     user.last_active_at = dt_mod.datetime.utcnow()
     db.commit()
-    auth.invalidate_user_cache(user.username)
+    auth.cache_user_snapshot(user)
     access_token = auth.create_access_token(data={"sub": user.username, "role": user.role})
     return {"access_token": access_token, "token_type": "bearer"}
 
@@ -229,7 +283,7 @@ def login_user_json(payload: JSONLoginRequest, db: Session = Depends(get_db)):
     import datetime as dt_mod
     user.last_active_at = dt_mod.datetime.utcnow()
     db.commit()
-    auth.invalidate_user_cache(user.username)
+    auth.cache_user_snapshot(user)
     access_token = auth.create_access_token(data={"sub": user.username, "role": user.role})
     return {"access_token": access_token, "token_type": "bearer"}
 
@@ -271,6 +325,9 @@ def _write_audit(
             after_data=after_data,
         )
     )
+    from cache_utils import entity_cache
+    entity_cache.invalidate("admin_overview")
+    entity_cache.invalidate("audit_logs:")
 
 
 # ----------------- FAMILY MEMBER ENDPOINTS -----------------
@@ -296,6 +353,9 @@ def _push_notification(
             is_read=False,
         )
     )
+    from cache_utils import entity_cache
+    entity_cache.invalidate(f"notif:{user_id}")
+    entity_cache.invalidate("admin_notifications")
 
 
 @app.get("/api/family-members", response_model=List[schemas.FamilyMemberResponse])
@@ -416,6 +476,7 @@ def update_family_member_profile(
     db.refresh(member)
     from cache_utils import entity_cache
     entity_cache.invalidate("family_members")
+    entity_cache.invalidate("admin_overview")
     return member
 
 
@@ -457,6 +518,7 @@ def update_family_member_access(
     db.refresh(member)
     from cache_utils import entity_cache
     entity_cache.invalidate("family_members")
+    entity_cache.invalidate("admin_overview")
     return member
 
 
@@ -563,6 +625,7 @@ def delete_family_member(
     entity_cache.invalidate(f"expenses:{id}")
     entity_cache.invalidate(f"expenses_feed:{id}")
     entity_cache.invalidate("expenses_feed:bhega")
+    entity_cache.invalidate("admin_overview")
     return None
 
 
@@ -733,13 +796,21 @@ def list_notifications(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(auth.get_current_user),
 ):
-    return (
+    from cache_utils import entity_cache
+    cache_key = f"notif:{current_user.id}"
+    cached = entity_cache.get(cache_key)
+    if cached is not None:
+        return cached
+    rows = (
         db.query(models.Notification)
         .filter(models.Notification.user_id == current_user.id)
         .order_by(models.Notification.is_read.asc(), models.Notification.created_at.desc())
         .limit(50)
         .all()
     )
+    res = [schemas.NotificationResponse.model_validate(r).model_dump() for r in rows]
+    entity_cache.set(cache_key, res, ttl=60.0)
+    return res
 
 
 @app.post("/api/notifications/{id}/read", status_code=status.HTTP_204_NO_CONTENT)
@@ -756,6 +827,9 @@ def mark_notification_read(
     if notif:
         notif.is_read = True
         db.commit()
+        from cache_utils import entity_cache
+        entity_cache.invalidate(f"notif:{current_user.id}")
+        entity_cache.invalidate("admin_notifications")
     return None
 
 
@@ -769,6 +843,9 @@ def mark_all_notifications_read(
         models.Notification.is_read == False,  # noqa: E712
     ).update({"is_read": True})
     db.commit()
+    from cache_utils import entity_cache
+    entity_cache.invalidate(f"notif:{current_user.id}")
+    entity_cache.invalidate("admin_notifications")
     return None
 
 
@@ -936,6 +1013,7 @@ def update_business_manager(
     db.refresh(biz)
     from cache_utils import entity_cache
     entity_cache.invalidate("businesses")
+    entity_cache.invalidate("admin_overview")
     return biz
 
 @app.put("/api/businesses/{id}/columns", response_model=schemas.BusinessResponse)
@@ -954,6 +1032,7 @@ def update_business_columns(
     db.refresh(biz)
     from cache_utils import entity_cache
     entity_cache.invalidate("businesses")
+    entity_cache.invalidate("admin_overview")
     return biz
 
 
@@ -1204,6 +1283,12 @@ def get_consolidated_transactions(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(auth.get_current_user)
 ):
+    from cache_utils import consolidated_cache
+    tx_cache_key = f"tx_list:{financial_year}:{month}:{primary_account}:{business_stream}:{flow_type}:{category_group}:{search}:{tx_type}:{skip}:{limit}"
+    cached_txs = consolidated_cache.get(tx_cache_key)
+    if cached_txs is not None:
+        return cached_txs
+
     from sqlalchemy.orm import selectinload
     query = db.query(models.ConsolidatedTransaction).options(selectinload(models.ConsolidatedTransaction.splits))
 
@@ -1253,7 +1338,10 @@ def get_consolidated_transactions(
             (models.ConsolidatedTransaction.business_stream.ilike(term))
         )
 
-    return query.order_by(models.ConsolidatedTransaction.date.desc(), models.ConsolidatedTransaction.id.desc()).offset(skip).limit(limit).all()
+    rows = query.order_by(models.ConsolidatedTransaction.date.desc(), models.ConsolidatedTransaction.id.desc()).offset(skip).limit(limit).all()
+    res = [schemas.ConsolidatedTransactionResponse.model_validate(r).model_dump() for r in rows]
+    consolidated_cache.set(tx_cache_key, res)
+    return res
 
 @app.get("/api/consolidated/summary", response_model=schemas.ConsolidatedSummaryResponse)
 def get_consolidated_summary(
@@ -1295,72 +1383,93 @@ def get_consolidated_summary(
     if meta is None:
         consolidated_service.ensure_accounts_synced(db)
 
-        all_years = [y[0] for y in db.query(distinct(models.ConsolidatedTransaction.financial_year)).order_by(models.ConsolidatedTransaction.financial_year.desc()).all() if y[0]]
-        all_cats = [c[0] for c in db.query(distinct(models.ConsolidatedTransaction.category_group)).order_by(models.ConsolidatedTransaction.category_group.asc()).all() if c[0]]
-        all_streams = [s[0] for s in db.query(distinct(models.ConsolidatedTransaction.business_stream)).order_by(models.ConsolidatedTransaction.business_stream.asc()).all() if s[0]]
-        prim_accs = set(a[0] for a in db.query(distinct(models.ConsolidatedTransaction.primary_account)).all() if a[0])
-        split_accs = set(s[0] for s in db.query(distinct(models.ConsolidatedSplit.account_name)).all() if s[0])
-        all_accounts = sorted(list(prim_accs | split_accs))
+        tx_meta_rows = db.query(
+            models.ConsolidatedTransaction.date,
+            models.ConsolidatedTransaction.financial_year,
+            models.ConsolidatedTransaction.category_group,
+            models.ConsolidatedTransaction.business_stream,
+            models.ConsolidatedTransaction.primary_account,
+        ).all()
+        split_accs = {
+            s[0]
+            for s in db.query(distinct(models.ConsolidatedSplit.account_name)).all()
+            if s[0]
+        }
 
-        dates = [d[0] for d in db.query(distinct(models.ConsolidatedTransaction.date)).order_by(models.ConsolidatedTransaction.date.desc()).all() if d[0]]
+        years_set = {r[1] for r in tx_meta_rows if r[1]}
+        cats_set = {r[2] for r in tx_meta_rows if r[2]}
+        streams_set = {r[3] for r in tx_meta_rows if r[3]}
+        prim_accs = {r[4] for r in tx_meta_rows if r[4]}
+        all_dates = sorted({r[0] for r in tx_meta_rows if r[0]}, reverse=True)
+
         month_set = []
         seen_m = set()
-        for d in dates:
+        for d in all_dates:
             m_str = d.strftime("%Y-%m")
             if m_str not in seen_m:
                 seen_m.add(m_str)
                 month_set.append(m_str)
 
         meta = {
-            "all_years": all_years,
+            "all_years": sorted(years_set, reverse=True),
             "month_set": month_set,
-            "all_cats": all_cats,
-            "all_streams": all_streams,
-            "all_accounts": all_accounts,
+            "all_cats": sorted(cats_set),
+            "all_streams": sorted(streams_set),
+            "all_accounts": sorted(list(prim_accs | split_accs)),
         }
         consolidated_cache.set("summary_meta", meta)
 
     kpi_cache_key = f"summary_kpi:{start_d or 'all'}:{end_d or 'all'}"
     kpi = consolidated_cache.get(kpi_cache_key)
     if kpi is None:
-        cb_q = db.query(func.coalesce(func.sum(models.ConsolidatedSplit.amount), 0.0)).filter(
-            models.ConsolidatedSplit.account_name == "Cashbook"
-        )
-        root_q = (
+        from sqlalchemy import case
+        split_agg_q = (
             db.query(
                 models.ConsolidatedAccount.root_type,
-                func.sum(models.ConsolidatedSplit.amount),
+                models.ConsolidatedAccount.is_active,
+                case((models.ConsolidatedSplit.account_name == "Cashbook", 1), else_=0),
+                func.coalesce(func.sum(models.ConsolidatedSplit.amount), 0.0),
             )
-            .join(
+            .outerjoin(
                 models.ConsolidatedAccount,
                 models.ConsolidatedSplit.account_name == models.ConsolidatedAccount.full_name,
             )
-            .filter(models.ConsolidatedAccount.is_active == True)  # noqa: E712
         )
-        tb_q = db.query(func.coalesce(func.sum(models.ConsolidatedSplit.amount), 0.0))
-
         if start_d or end_d:
-            cb_q = cb_q.join(models.ConsolidatedTransaction)
-            root_q = root_q.join(models.ConsolidatedTransaction)
-            tb_q = tb_q.join(models.ConsolidatedTransaction)
+            split_agg_q = split_agg_q.join(
+                models.ConsolidatedTransaction,
+                models.ConsolidatedSplit.transaction_id == models.ConsolidatedTransaction.id,
+            )
             if start_d:
-                cb_q = cb_q.filter(models.ConsolidatedTransaction.date >= start_d)
-                root_q = root_q.filter(models.ConsolidatedTransaction.date >= start_d)
-                tb_q = tb_q.filter(models.ConsolidatedTransaction.date >= start_d)
+                split_agg_q = split_agg_q.filter(models.ConsolidatedTransaction.date >= start_d)
             if end_d:
-                cb_q = cb_q.filter(models.ConsolidatedTransaction.date <= end_d)
-                root_q = root_q.filter(models.ConsolidatedTransaction.date <= end_d)
-                tb_q = tb_q.filter(models.ConsolidatedTransaction.date <= end_d)
+                split_agg_q = split_agg_q.filter(models.ConsolidatedTransaction.date <= end_d)
 
-        cb_sum = round(float(cb_q.scalar() or 0.0), 2)
-        root_sums = dict(root_q.group_by(models.ConsolidatedAccount.root_type).all())
+        grouped_rows = split_agg_q.group_by(
+            models.ConsolidatedAccount.root_type,
+            models.ConsolidatedAccount.is_active,
+            case((models.ConsolidatedSplit.account_name == "Cashbook", 1), else_=0),
+        ).all()
+
+        cb_raw = 0.0
+        tb_diff_raw = 0.0
+        root_sums: dict = {}
+        for r_type, r_active, is_cb, amt_sum in grouped_rows:
+            val = float(amt_sum or 0.0)
+            tb_diff_raw += val
+            if is_cb:
+                cb_raw += val
+            if r_active is True and r_type:
+                root_sums[r_type] = root_sums.get(r_type, 0.0) + val
+
+        cb_sum = round(cb_raw, 2)
         tot_asset = round(
             float((root_sums.get('ASSET') or 0.0) + (root_sums.get('CASH') or 0.0) + (root_sums.get('BANK') or 0.0)),
             2,
         )
         tot_liab = round(abs(float(root_sums.get('LIABILITY') or 0.0)), 2)
         tot_diff = round(tot_asset - tot_liab, 2)
-        tb_diff_paise = int(round(float(tb_q.scalar() or 0.0) * 100))
+        tb_diff_paise = int(round(tb_diff_raw * 100))
 
         kpi = {
             "cb_sum": cb_sum,
@@ -1636,10 +1745,33 @@ def get_financial_years(
         )
         .all()
     )
+    date_counts: list = []
+    if rows:
+        from sqlalchemy import union_all
+        min_d = min(r.start_date for r in rows)
+        max_d = max(r.end_date for r in rows)
+        q_biz = (
+            db.query(models.BusinessRecord.date.label("d"), func.count(models.BusinessRecord.id).label("c"))
+            .filter(models.BusinessRecord.date >= min_d, models.BusinessRecord.date <= max_d)
+            .group_by(models.BusinessRecord.date)
+        )
+        q_fam = (
+            db.query(models.FamilyExpense.date.label("d"), func.count(models.FamilyExpense.id).label("c"))
+            .filter(models.FamilyExpense.date >= min_d, models.FamilyExpense.date <= max_d)
+            .group_by(models.FamilyExpense.date)
+        )
+        q_cb = (
+            db.query(models.ConsolidatedTransaction.date.label("d"), func.count(models.ConsolidatedTransaction.id).label("c"))
+            .filter(models.ConsolidatedTransaction.date >= min_d, models.ConsolidatedTransaction.date <= max_d)
+            .group_by(models.ConsolidatedTransaction.date)
+        )
+        combined = union_all(q_biz, q_fam, q_cb).alias("fy_date_counts")
+        date_counts = db.query(combined.c.d, func.sum(combined.c.c)).group_by(combined.c.d).all()
+
     res = []
     for r in rows:
         item = schemas.FinancialYearResponse.model_validate(r).model_dump()
-        item["entries_count"] = _count_fy_entries(db, r.start_date, r.end_date)
+        item["entries_count"] = int(sum(int(cnt or 0) for dt, cnt in date_counts if r.start_date <= dt <= r.end_date))
         res.append(item)
     entity_cache.set("financial_years", res)
     return res
@@ -1851,15 +1983,24 @@ def admin_overview(
     db: Session = Depends(get_db),
     admin_user: models.User = Depends(auth.get_current_admin),
 ):
+    from cache_utils import entity_cache
+    cached = entity_cache.get("admin_overview")
+    if cached is not None:
+        return cached
+
     import datetime as dt_mod
     today = dt_mod.date.today()
-    members = db.query(models.FamilyMember).all()
-    businesses = db.query(models.Business).all()
-    users = db.query(models.User).all()
-    fys = db.query(models.FinancialYear).order_by(models.FinancialYear.start_date.desc()).all()
+    members = db.query(models.FamilyMember.id, models.FamilyMember.name, models.FamilyMember.allowed_user_ids).all()
+    businesses = db.query(models.Business.id, models.Business.name, models.Business.manager_id, models.Business.is_archived).all()
+    users = db.query(models.User.id, models.User.is_active).all()
+    fys = db.query(
+        models.FinancialYear.label,
+        models.FinancialYear.start_date,
+        models.FinancialYear.end_date,
+    ).order_by(models.FinancialYear.start_date.desc()).all()
 
-    active_users = [u for u in users if getattr(u, "is_active", True)]
-    active_businesses = [b for b in businesses if not getattr(b, "is_archived", False)]
+    active_users = [u for u in users if u.is_active]
+    active_businesses = [b for b in businesses if not b.is_archived]
     current_fy = next((f for f in fys if f.start_date <= today <= f.end_date), fys[0] if fys else None)
 
     members_without_login = [{"id": m.id, "name": m.name} for m in members if not (m.allowed_user_ids or [])]
@@ -1872,7 +2013,7 @@ def admin_overview(
         .limit(8)
         .all()
     )
-    return {
+    res = {
         "counts": {
             "family_members": len(members),
             "businesses": len(active_businesses),
@@ -1887,6 +2028,8 @@ def admin_overview(
         },
         "recent_activity": [schemas.AuditLogResponse.model_validate(a).model_dump() for a in recent_audits],
     }
+    entity_cache.set("admin_overview", res)
+    return res
 
 
 @app.post("/api/admin/keyword-preview")
@@ -2094,6 +2237,12 @@ def list_audit_logs(
     db: Session = Depends(get_db),
     admin_user: models.User = Depends(auth.get_current_admin),
 ):
+    from cache_utils import entity_cache
+    cache_key = f"audit_logs:{start_date}:{end_date}:{actor_user_id}:{limit}"
+    cached = entity_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
     import datetime as dt_mod
     q = db.query(models.AuditLog)
     if actor_user_id:
@@ -2110,7 +2259,10 @@ def list_audit_logs(
             q = q.filter(models.AuditLog.created_at < ed)
         except ValueError:
             pass
-    return q.order_by(models.AuditLog.created_at.desc(), models.AuditLog.id.desc()).limit(min(limit, 500)).all()
+    rows = q.order_by(models.AuditLog.created_at.desc(), models.AuditLog.id.desc()).limit(min(limit, 500)).all()
+    res = [schemas.AuditLogResponse.model_validate(r).model_dump() for r in rows]
+    entity_cache.set(cache_key, res)
+    return res
 
 
 @app.get("/api/admin/notifications", response_model=List[schemas.NotificationResponse])
@@ -2118,12 +2270,19 @@ def list_admin_notifications_feed(
     db: Session = Depends(get_db),
     admin_user: models.User = Depends(auth.get_current_admin),
 ):
-    return (
+    from cache_utils import entity_cache
+    cached = entity_cache.get("admin_notifications")
+    if cached is not None:
+        return cached
+    rows = (
         db.query(models.Notification)
         .order_by(models.Notification.created_at.desc(), models.Notification.id.desc())
         .limit(100)
         .all()
     )
+    res = [schemas.NotificationResponse.model_validate(r).model_dump() for r in rows]
+    entity_cache.set("admin_notifications", res, ttl=60.0)
+    return res
 
 
 @app.put("/api/admin/cashbook/upload-permissions", response_model=List[schemas.UserResponse])
@@ -2160,6 +2319,11 @@ def list_consolidated_batches(
     db: Session = Depends(get_db),
     admin_user: models.User = Depends(auth.get_current_admin),
 ):
+    from cache_utils import consolidated_cache
+    cached = consolidated_cache.get("batches")
+    if cached is not None:
+        return cached
+
     rows = (
         db.query(
             models.ConsolidatedTransaction.source_batch,
@@ -2172,7 +2336,7 @@ def list_consolidated_batches(
         .order_by(func.max(models.ConsolidatedTransaction.created_at).desc())
         .all()
     )
-    return [
+    res = [
         {
             "source_batch": batch or "Manual / Legacy Import",
             "tx_count": int(cnt),
@@ -2182,6 +2346,8 @@ def list_consolidated_batches(
         }
         for batch, cnt, dmin, dmax, uat in rows
     ]
+    consolidated_cache.set("batches", res)
+    return res
 
 
 @app.post("/api/consolidated/reset-secure")

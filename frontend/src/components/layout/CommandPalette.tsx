@@ -38,8 +38,8 @@ export function CommandPalette({
   const navigate = useNavigate();
   const { t } = useLanguage();
   const { isAdmin } = useAuth();
-  const { data: businesses = [] } = useBusinessesQuery();
-  const { data: members = [] } = useFamilyMembersQuery();
+  const { data: businesses = [] } = useBusinessesQuery(open);
+  const { data: members = [] } = useFamilyMembersQuery(open);
   const { isTop, overlayRoot } = useOverlayRegistration(open, 'palette', onClose, {
     closeOnEsc: true,
     closeOnBack: true,

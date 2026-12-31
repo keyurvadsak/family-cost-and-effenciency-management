@@ -4,7 +4,7 @@ from typing import Optional
 from jose import JWTError, jwt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 from database import get_db
 from cache_utils import user_cache
 import models
@@ -41,6 +41,23 @@ def create_access_token(data: dict, expires_delta: Optional[datetime.timedelta] 
     encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
     return encoded_jwt
 
+def cache_user_snapshot(user: models.User) -> models.User:
+    """Store lightweight detached user snapshot (without password hash) in user_cache."""
+    snapshot = models.User(
+        id=user.id,
+        username=user.username,
+        display_name=getattr(user, "display_name", None),
+        hashed_password="",
+        role=user.role,
+        is_active=getattr(user, "is_active", True),
+        can_upload_csv=bool(getattr(user, "can_upload_csv", False)),
+        last_active_at=getattr(user, "last_active_at", None),
+        created_at=user.created_at,
+    )
+    user_cache.set(f"user:{user.username}", snapshot)
+    return snapshot
+
+
 def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)) -> models.User:
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -60,7 +77,23 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
     if cached is not None:
         return cached
 
-    user = db.query(models.User).filter(models.User.username == token_data.username).first()
+    user = (
+        db.query(models.User)
+        .options(
+            load_only(
+                models.User.id,
+                models.User.username,
+                models.User.display_name,
+                models.User.role,
+                models.User.is_active,
+                models.User.can_upload_csv,
+                models.User.last_active_at,
+                models.User.created_at,
+            )
+        )
+        .filter(models.User.username == token_data.username)
+        .first()
+    )
     if user is None:
         raise credentials_exception
     if getattr(user, "is_active", True) is False:
@@ -69,20 +102,7 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
             detail="Account is disabled. Contact an administrator.",
         )
 
-    # Store lightweight detached snapshot so subsequent requests skip DB roundtrip
-    snapshot = models.User(
-        id=user.id,
-        username=user.username,
-        display_name=getattr(user, "display_name", None),
-        hashed_password="",
-        role=user.role,
-        is_active=getattr(user, "is_active", True),
-        can_upload_csv=bool(getattr(user, "can_upload_csv", False)),
-        last_active_at=getattr(user, "last_active_at", None),
-        created_at=user.created_at,
-    )
-    user_cache.set(f"user:{token_data.username}", snapshot)
-    return snapshot
+    return cache_user_snapshot(user)
 
 def invalidate_user_cache(username: Optional[str] = None) -> None:
     if username:

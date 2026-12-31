@@ -1117,16 +1117,13 @@ def update_account_metadata(
     }
 
 
-def match_member_cashbook_expenses(
-    db: Session,
+def _match_member_from_loaded(
+    txs: List[models.ConsolidatedTransaction],
+    acc_meta_map: Dict[str, str],
     cashbook_accounts: List[str],
     mention_keywords: List[str],
 ) -> List[Dict[str, Any]]:
-    """
-    Scan consolidated Cashbook transactions matching any of the member's
-    configured keywords (case-insensitive token boundary, e.g. H.T, H.t)
-    within the selected Cashbook accounts (or all EXPENSES:* accounts).
-    """
+    """Pure in-memory matcher over preloaded transactions & account labels."""
     clean_keywords: List[str] = []
     seen_lower: Set[str] = set()
     for raw in mention_keywords or []:
@@ -1163,19 +1160,6 @@ def match_member_cashbook_expenses(
                 return True
         return False
 
-    ensure_accounts_synced(db)
-    acc_meta_map: Dict[str, str] = {
-        a.full_name: (a.gujarati_name or a.name or a.full_name)
-        for a in db.query(models.ConsolidatedAccount).all()
-    }
-
-    txs = (
-        db.query(models.ConsolidatedTransaction)
-        .options(selectinload(models.ConsolidatedTransaction.splits))
-        .order_by(models.ConsolidatedTransaction.date.desc(), models.ConsolidatedTransaction.id.desc())
-        .all()
-    )
-
     matched: List[Dict[str, Any]] = []
     for tx in txs:
         matching_splits = [
@@ -1185,7 +1169,6 @@ def match_member_cashbook_expenses(
         if not matching_splits:
             continue
 
-        # Fallback: sum positive expense splits in integer paise
         net_paise = sum(int(round((sp.amount or 0.0) * 100)) for sp in matching_splits)
         if net_paise <= 0:
             continue
@@ -1237,34 +1220,104 @@ def match_member_cashbook_expenses(
     return matched
 
 
+def _load_expense_txs_and_acc_map(
+    db: Session,
+    account_prefixes: Optional[List[str]] = None,
+) -> Tuple[List[models.ConsolidatedTransaction], Dict[str, str]]:
+    """Fetch account label lookup + matching transactions with splits in 2 queries total."""
+    ensure_accounts_synced(db)
+    acc_rows = db.query(
+        models.ConsolidatedAccount.full_name,
+        models.ConsolidatedAccount.gujarati_name,
+        models.ConsolidatedAccount.name,
+    ).all()
+    acc_meta_map: Dict[str, str] = {
+        full_n: (guj_n or leaf_n or full_n) for full_n, guj_n, leaf_n in acc_rows
+    }
+
+    tx_q = db.query(models.ConsolidatedTransaction).options(
+        selectinload(models.ConsolidatedTransaction.splits)
+    )
+    if account_prefixes:
+        from sqlalchemy import or_
+        clauses = []
+        for p in account_prefixes:
+            if p == "__EXPENSE__":
+                clauses.append(models.ConsolidatedSplit.account_name == "EXPENSES")
+                clauses.append(models.ConsolidatedSplit.account_name.startswith("EXPENSES:"))
+                clauses.append(models.ConsolidatedSplit.account_type.in_(("EXPENSE", "expense", "Expense")))
+            else:
+                clauses.append(models.ConsolidatedSplit.account_name == p)
+                clauses.append(models.ConsolidatedSplit.account_name.startswith(p + ":"))
+        if clauses:
+            tx_q = tx_q.filter(models.ConsolidatedTransaction.splits.any(or_(*clauses)))
+
+    txs = tx_q.order_by(
+        models.ConsolidatedTransaction.date.desc(),
+        models.ConsolidatedTransaction.id.desc(),
+    ).all()
+    return txs, acc_meta_map
+
+
+def match_member_cashbook_expenses(
+    db: Session,
+    cashbook_accounts: List[str],
+    mention_keywords: List[str],
+) -> List[Dict[str, Any]]:
+    """
+    Scan consolidated Cashbook transactions matching any of the member's
+    configured keywords (case-insensitive token boundary, e.g. H.T, H.t)
+    within the selected Cashbook accounts (or all EXPENSES:* accounts).
+    """
+    if not any((k or "").strip() for k in (mention_keywords or [])):
+        return []
+
+    clean_accounts = [a.strip() for a in (cashbook_accounts or []) if a and a.strip()]
+    use_all_expenses = len(clean_accounts) == 0 or "ALL_EXPENSES" in clean_accounts
+    sql_prefixes = ["__EXPENSE__"] if use_all_expenses else clean_accounts
+
+    txs, acc_meta_map = _load_expense_txs_and_acc_map(db, sql_prefixes)
+    return _match_member_from_loaded(txs, acc_meta_map, cashbook_accounts, mention_keywords)
+
+
 def get_unmatched_cashbook_expenses(db: Session) -> List[Dict[str, Any]]:
     """
     Return all Cashbook EXPENSE transactions that do NOT match any configured
     FamilyMember keyword/account rule — representing shared/unassigned 'Bhega Kharch'.
+    Single-pass over loaded transactions (eliminates N+1 member loop reloads).
     """
-    ensure_accounts_synced(db)
-    members = db.query(models.FamilyMember).all()
+    from cache_utils import entity_cache
+    cached = entity_cache.get("expenses_feed:bhega_unmatched")
+    if cached is not None:
+        return cached
+
+    members = db.query(
+        models.FamilyMember.cashbook_accounts,
+        models.FamilyMember.mention_keywords,
+    ).all()
+
+    # Load all transactions only if a member targets non-EXPENSE custom prefixes;
+    # otherwise SQL-filter strictly to EXPENSE splits.
+    needs_non_expense = any(
+        any(
+            (a or "").strip()
+            and (a or "").strip() != "ALL_EXPENSES"
+            and not (a or "").strip().upper().startswith("EXPENSES")
+            for a in (accs or [])
+        )
+        for accs, _ in members
+    )
+    txs, acc_meta_map = _load_expense_txs_and_acc_map(
+        db, None if needs_non_expense else ["__EXPENSE__"]
+    )
+
     matched_tx_ids: Set[int] = set()
-    for member in members:
-        member_matches = match_member_cashbook_expenses(
-            db,
-            cashbook_accounts=member.cashbook_accounts or [],
-            mention_keywords=member.mention_keywords or [],
+    for cb_accs, kws in members:
+        member_matches = _match_member_from_loaded(
+            txs, acc_meta_map, cb_accs or [], kws or []
         )
         for item in member_matches:
             matched_tx_ids.add(item["tx_id"])
-
-    acc_meta_map: Dict[str, str] = {
-        a.full_name: (a.gujarati_name or a.name or a.full_name)
-        for a in db.query(models.ConsolidatedAccount).all()
-    }
-
-    txs = (
-        db.query(models.ConsolidatedTransaction)
-        .options(selectinload(models.ConsolidatedTransaction.splits))
-        .order_by(models.ConsolidatedTransaction.date.desc(), models.ConsolidatedTransaction.id.desc())
-        .all()
-    )
 
     unmatched: List[Dict[str, Any]] = []
     for tx in txs:
@@ -1316,4 +1369,5 @@ def get_unmatched_cashbook_expenses(db: Session) -> List[Dict[str, Any]]:
             "amount": net_paise / 100.0,
         })
 
+    entity_cache.set("expenses_feed:bhega_unmatched", unmatched)
     return unmatched

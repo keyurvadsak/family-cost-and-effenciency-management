@@ -41,4 +41,4 @@ class TTLCache:
 
 consolidated_cache = TTLCache(default_ttl=180.0)
 entity_cache = TTLCache(default_ttl=120.0)
-user_cache = TTLCache(default_ttl=30.0)
+user_cache = TTLCache(default_ttl=300.0)
