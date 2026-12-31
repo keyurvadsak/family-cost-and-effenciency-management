@@ -47,7 +47,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const u = await authApi.getCurrentUser();
       setUser(u);
       localStorage.setItem(USER_CACHE_KEY, JSON.stringify(u));
-      prefetchAfterLogin();
+      if (window.location.pathname === '/dashboard' || window.location.pathname === '/login') {
+        prefetchAfterLogin();
+      }
     } catch {
       localStorage.removeItem('family_token');
       localStorage.removeItem(USER_CACHE_KEY);

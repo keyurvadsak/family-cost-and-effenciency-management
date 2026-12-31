@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import type { FinancialYear } from '../../api';
 import { getIstTodayIso } from '../../lib/dateInput';
 import {
@@ -19,22 +19,16 @@ export function usePeriodFilterState(financialYears?: FinancialYear[]) {
     [financialYears]
   );
 
-  const [selection, setSelectionState] = useState<PeriodSelection>(() =>
-    currentFy ? (`fy:${currentFy.id}` as PeriodSelection) : 'all'
-  );
+  // Derive default Current FY synchronously so consumers never fire an intermediate 'all' query first
+  const [manualSelection, setManualSelection] = useState<PeriodSelection | null>(null);
   const [customStart, setCustomStart] = useState('');
   const [customEnd, setCustomEnd] = useState('');
-  const userChangedRef = useRef(false);
 
-  useEffect(() => {
-    if (!userChangedRef.current && currentFy) {
-      setSelectionState(`fy:${currentFy.id}` as PeriodSelection);
-    }
-  }, [currentFy?.id]);
+  const selection: PeriodSelection =
+    manualSelection ?? (currentFy ? (`fy:${currentFy.id}` as PeriodSelection) : 'all');
 
   const setSelection = useCallback((next: PeriodSelection) => {
-    userChangedRef.current = true;
-    setSelectionState(next);
+    setManualSelection(next);
   }, []);
 
   const bounds = useMemo(

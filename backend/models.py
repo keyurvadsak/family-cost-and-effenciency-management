@@ -21,6 +21,10 @@ class User(Base):
     businesses_created = relationship("Business", foreign_keys="[Business.created_by]", back_populates="creator")
     records_added = relationship("BusinessRecord", back_populates="creator")
 
+    __table_args__ = (
+        Index("ix_users_role_active", "role", "is_active"),
+    )
+
 
 class FamilyMember(Base):
     __tablename__ = "family_members"
@@ -96,6 +100,10 @@ class Business(Base):
     manager = relationship("User", foreign_keys=[manager_id])
     records = relationship("BusinessRecord", back_populates="business", cascade="all, delete-orphan")
     investments = relationship("BusinessInvestment", back_populates="business", cascade="all, delete-orphan")
+
+    __table_args__ = (
+        Index("ix_businesses_mgr_archived", "manager_id", "is_archived"),
+    )
 
 
 class BusinessRecord(Base):
@@ -173,6 +181,7 @@ class ConsolidatedTransaction(Base):
     __table_args__ = (
         Index("ix_consolidated_tx_date_id", "date", "id"),
         Index("ix_consolidated_tx_fy_date", "financial_year", "date"),
+        Index("ix_consolidated_tx_created_at", "created_at"),
     )
 
 

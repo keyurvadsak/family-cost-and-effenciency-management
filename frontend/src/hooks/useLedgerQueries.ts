@@ -32,7 +32,7 @@ export function prefetchAfterLogin() {
     queryFn: () => businessApi.list(),
   });
   void queryClient.prefetchQuery({
-    queryKey: queryKeys.consolidatedSummary('default'),
+    queryKey: queryKeys.consolidatedSummary('all:all'),
     queryFn: () => consolidatedApi.getSummary(),
   });
   void queryClient.prefetchQuery({
@@ -103,10 +103,11 @@ export function useUsersQuery(enabled = true) {
   });
 }
 
-export function useFamilyMembersQuery() {
+export function useFamilyMembersQuery(enabled = true) {
   return useQuery({
     queryKey: queryKeys.familyMembers,
     queryFn: () => familyApi.list(),
+    enabled,
   });
 }
 
@@ -118,10 +119,11 @@ export function useFamilyExpensesQuery(memberId: number | null) {
   });
 }
 
-export function useBusinessesQuery() {
+export function useBusinessesQuery(enabled = true) {
   return useQuery({
     queryKey: queryKeys.businesses,
     queryFn: () => businessApi.list(),
+    enabled,
   });
 }
 

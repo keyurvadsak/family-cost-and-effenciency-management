@@ -34,12 +34,21 @@ engine_kwargs = {}
 if "sqlite" in DATABASE_URL:
     connect_args = {"check_same_thread": False}
 else:
-    # Keep connections warm & recover cleanly from pooler drops
+    # Avoid per-request SELECT 1 pre_ping round-trips; rely on frequent pool_recycle
+    # plus TCP keepalives (for psycopg2) to prevent idle drops cleanly.
+    if "psycopg2" in DATABASE_URL:
+        connect_args = {
+            "connect_timeout": 10,
+            "keepalives": 1,
+            "keepalives_idle": 30,
+            "keepalives_interval": 10,
+            "keepalives_count": 3,
+        }
     engine_kwargs = {
-        "pool_pre_ping": True,
+        "pool_pre_ping": False,
         "pool_size": 10,
         "max_overflow": 20,
-        "pool_recycle": 300,
+        "pool_recycle": 120,
     }
 
 # Connect strictly to the live database
