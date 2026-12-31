@@ -46,15 +46,32 @@ export function parseDDMMYYYYToIso(
   return { iso };
 }
 
-export function getIstTodayIso(): string {
-  const now = new Date();
-  const ist = new Date(now.toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
-  return `${ist.getFullYear()}-${String(ist.getMonth() + 1).padStart(2, '0')}-${String(ist.getDate()).padStart(2, '0')}`;
+const istDateFmt = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Kolkata',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
+const istHourFmt = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'Asia/Kolkata',
+  hour: 'numeric',
+  hour12: false,
+});
+
+export function getIstTodayIso(now: Date = new Date()): string {
+  return istDateFmt.format(now);
 }
 
-export function getIstYesterdayIso(): string {
-  const now = new Date();
-  const ist = new Date(now.toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
-  ist.setDate(ist.getDate() - 1);
-  return `${ist.getFullYear()}-${String(ist.getMonth() + 1).padStart(2, '0')}-${String(ist.getDate()).padStart(2, '0')}`;
+export function getIstYesterdayIso(now: Date = new Date()): string {
+  const todayIso = getIstTodayIso(now);
+  const d = new Date(`${todayIso}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate() - 1);
+  return d.toISOString().slice(0, 10);
+}
+
+export function getIstHour(now: Date = new Date()): number {
+  const h = Number(istHourFmt.format(now));
+  if (!Number.isFinite(h)) return now.getHours();
+  return h === 24 ? 0 : h;
 }

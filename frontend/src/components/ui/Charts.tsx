@@ -1,4 +1,4 @@
-import { formatINR } from '../../lib/format';
+import { formatINR, isSaveDataEnabled } from '../../lib/format';
 
 interface SparklineProps {
   data: number[];
@@ -13,9 +13,10 @@ export function Sparkline({
   height = 28,
   width = 76,
 }: SparklineProps) {
-  if (!data || data.length < 2) {
+  const saveData = isSaveDataEnabled();
+  if (saveData || !data || data.length < 2) {
     return (
-      <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} aria-hidden="true">
+      <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} aria-hidden="true" data-save-data={saveData ? '1' : undefined}>
         <line
           x1="2"
           y1={height / 2}

@@ -10,7 +10,6 @@ import {
   LogOut,
   Search,
   ChevronRight,
-  MoreHorizontal,
   Bell,
   Check,
   CheckCheck,
@@ -25,7 +24,8 @@ import {
   prefetchAfterLogin,
   useNotificationsQuery,
 } from '../../hooks/useLedgerQueries';
-import { formatRelativeTime } from '../../lib/format';
+import { formatIstDateTime, formatRelativeTime } from '../../lib/format';
+import { useNowTick } from '../../hooks/useNowTick';
 import { BrandLogo } from '../ui/BrandLogo';
 import { Avatar } from '../ui/Avatar';
 import { Badge } from '../ui/Badge';
@@ -37,19 +37,38 @@ import { InlineBanner } from '../ui/Banner';
 import ThemeToggle from '../ThemeToggle';
 import LanguageToggle from '../LanguageToggle';
 import { CommandPalette } from './CommandPalette';
+import { useIsMobile } from '../../hooks/useMediaQuery';
+import {
+  MobileAccountSheet,
+  MobileAppBar,
+  MobileBottomNav,
+  MobileHeaderProvider,
+  MobileSearchSheet,
+} from '../mobile';
 
 interface AppShellProps {
   children: React.ReactNode;
 }
 
 export default function AppShell({ children }: AppShellProps) {
+  return (
+    <MobileHeaderProvider>
+      <AppShellInner>{children}</AppShellInner>
+    </MobileHeaderProvider>
+  );
+}
+
+function AppShellInner({ children }: AppShellProps) {
   const { user, isAdmin, logout } = useAuth();
   const { t, language, setLanguage } = useLanguage();
   const { theme } = useTheme();
   const navigate = useNavigate();
   const location = useLocation();
+  const isMobile = useIsMobile();
+  const nowMs = useNowTick();
 
   const [cmdOpen, setCmdOpen] = useState(false);
+  const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
@@ -212,6 +231,17 @@ export default function AppShell({ children }: AppShellProps) {
 
       {/* ─── MAIN WORKSPACE ───────────────────────────────────────────── */}
       <div className="app-main-wrap">
+        {isMobile ? (
+          <MobileAppBar
+            username={user?.username || 'U'}
+            unreadCount={unreadCount}
+            notifications={notifications}
+            onOpenNotification={(n) => void handleOpenNotification(n as (typeof notifications)[number])}
+            onMarkAllRead={() => void handleMarkAllRead()}
+            onOpenSearch={() => setMobileSearchOpen(true)}
+            onOpenAccountSheet={() => setMoreOpen(true)}
+          />
+        ) : (
         <header className="app-topbar no-print">
           <div className="topbar-left">
             <nav className="breadcrumbs" aria-label="Breadcrumb">
@@ -354,7 +384,8 @@ export default function AppShell({ children }: AppShellProps) {
                             {n.message}
                           </span>
                           <span className="type-caption" style={{ fontSize: '0.7rem' }}>
-                            {formatRelativeTime(new Date(n.created_at).getTime(), language)}
+                            {formatIstDateTime(n.created_at, language)} ·{' '}
+                            {formatRelativeTime(n.created_at, language, { nowMs })}
                           </span>
                         </button>
                       ))}
@@ -419,6 +450,7 @@ export default function AppShell({ children }: AppShellProps) {
             />
           </div>
         </header>
+        )}
 
         {sessionExpired && (
           <div className="no-print" style={{ padding: '10px 20px 0' }}>
@@ -446,154 +478,93 @@ export default function AppShell({ children }: AppShellProps) {
       </div>
 
       {/* ─── MOBILE BOTTOM NAVIGATION (< 768px) ───────────────────────── */}
-      <nav className="app-bottom-nav no-print" aria-label="Mobile Navigation">
-        {navItems.map((item) => {
-          const Icon = item.icon;
-          const active = isRouteActive(item.to);
-          return (
-            <button
-              key={item.key}
-              type="button"
-              className={`bottom-nav-item ${active ? 'active' : ''}`}
-              onClick={() => navigate(item.to)}
-            >
-              <Icon size={20} strokeWidth={active ? 2.1 : 1.75} />
-              <span style={{ maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {item.label}
-              </span>
-            </button>
-          );
-        })}
-        <button
-          type="button"
-          className={`bottom-nav-item ${moreOpen ? 'active' : ''}`}
-          onClick={() => setMoreOpen(true)}
-        >
-          <MoreHorizontal size={20} strokeWidth={1.75} />
-          <span>{t('navMore')}</span>
-        </button>
-      </nav>
-
-      {/* Mobile More Bottom Sheet */}
-      <Drawer
-        open={moreOpen}
-        onClose={() => setMoreOpen(false)}
-        title={t('navMore')}
-        subtitle={`${user?.username} · ${isAdmin ? t('roleAdmin') : t('roleMember')}`}
-      >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          {isAdmin && (
-            <Button
-              variant="secondary"
-              size="lg"
-              leftIcon={<Shield size={18} />}
-              style={{ justifyContent: 'flex-start' }}
-              onClick={() => {
-                setMoreOpen(false);
-                navigate('/dashboard/admin');
-              }}
-            >
-              {t('navAdmin')}
-            </Button>
-          )}
-          <Button
-            variant="secondary"
-            size="lg"
-            leftIcon={<Settings size={18} />}
-            style={{ justifyContent: 'flex-start' }}
-            onClick={() => {
-              setMoreOpen(false);
-              setSettingsOpen(true);
-            }}
+      {isMobile ? (
+        <>
+          <MobileBottomNav moreOpen={moreOpen} onOpenMore={() => setMoreOpen(true)} />
+          <MobileAccountSheet
+            open={moreOpen}
+            onClose={() => setMoreOpen(false)}
+            username={user?.username || 'U'}
+            isAdmin={isAdmin}
+            onOpenAdmin={() => navigate('/dashboard/admin')}
+            onLogout={handleLogout}
+          />
+          <MobileSearchSheet open={mobileSearchOpen} onClose={() => setMobileSearchOpen(false)} />
+        </>
+      ) : (
+        <>
+          <Drawer
+            open={settingsOpen}
+            onClose={() => setSettingsOpen(false)}
+            title={t('navSettings')}
+            subtitle={t('brandFull')}
+            maxWidth={460}
           >
-            {t('navSettings')}
-          </Button>
-          <Button
-            variant="ghost"
-            size="lg"
-            leftIcon={<LogOut size={18} />}
-            style={{ justifyContent: 'flex-start', color: 'var(--text-secondary)' }}
-            onClick={() => {
-              setMoreOpen(false);
-              handleLogout();
-            }}
-          >
-            {t('logout')}
-          </Button>
-        </div>
-      </Drawer>
-
-      {/* Settings & Profile Drawer */}
-      <Drawer
-        open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
-        title={t('navSettings')}
-        subtitle={t('brandFull')}
-        maxWidth={460}
-      >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
-          <div className="mh-card" style={{ padding: 16, display: 'flex', alignItems: 'center', gap: 14 }}>
-            <Avatar name={user?.username || 'U'} size={44} tone="ink" />
-            <div>
-              <div style={{ fontWeight: 700, fontSize: '1rem' }}>{user?.username}</div>
-              <Badge tone={isAdmin ? 'gold' : 'neutral'}>
-                {isAdmin ? t('roleAdmin') : t('roleMember')}
-              </Badge>
-            </div>
-          </div>
-
-          <div className="mh-card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 14 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <div>
-                <div style={{ fontWeight: 600 }}>{t('languageLabel')}</div>
-                <div className="type-caption">ગુજરાતી / English</div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+              <div className="mh-card" style={{ padding: 16, display: 'flex', alignItems: 'center', gap: 14 }}>
+                <Avatar name={user?.username || 'U'} size={44} tone="ink" />
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: '1rem' }}>{user?.username}</div>
+                  <Badge tone={isAdmin ? 'gold' : 'neutral'}>
+                    {isAdmin ? t('roleAdmin') : t('roleMember')}
+                  </Badge>
+                </div>
               </div>
-              <div style={{ display: 'flex', gap: 6 }}>
-                <Button
-                  size="sm"
-                  variant={language === 'gu' ? 'primary' : 'secondary'}
-                  leftIcon={language === 'gu' ? <Check size={14} /> : undefined}
-                  onClick={() => setLanguage('gu')}
-                >
-                  ગુજરાતી
-                </Button>
-                <Button
-                  size="sm"
-                  variant={language === 'en' ? 'primary' : 'secondary'}
-                  leftIcon={language === 'en' ? <Check size={14} /> : undefined}
-                  onClick={() => setLanguage('en')}
-                >
-                  English
-                </Button>
+
+              <div className="mh-card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 14 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <div>
+                    <div style={{ fontWeight: 600 }}>{t('languageLabel')}</div>
+                    <div className="type-caption">ગુજરાતી / English</div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <Button
+                      size="sm"
+                      variant={language === 'gu' ? 'primary' : 'secondary'}
+                      leftIcon={language === 'gu' ? <Check size={14} /> : undefined}
+                      onClick={() => setLanguage('gu')}
+                    >
+                      ગુજરાતી
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant={language === 'en' ? 'primary' : 'secondary'}
+                      leftIcon={language === 'en' ? <Check size={14} /> : undefined}
+                      onClick={() => setLanguage('en')}
+                    >
+                      English
+                    </Button>
+                  </div>
+                </div>
+
+                <div style={{ height: 1, background: 'var(--border)' }} />
+
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <div>
+                    <div style={{ fontWeight: 600 }}>{theme === 'dark' ? t('darkMode') : t('lightMode')}</div>
+                    <div className="type-caption">Modern Heritage Finance</div>
+                  </div>
+                  <ThemeToggle />
+                </div>
               </div>
+
+              <Button
+                variant="secondary"
+                size="lg"
+                leftIcon={<LogOut size={16} />}
+                onClick={() => {
+                  setSettingsOpen(false);
+                  handleLogout();
+                }}
+              >
+                {t('logout')}
+              </Button>
             </div>
+          </Drawer>
 
-            <div style={{ height: 1, background: 'var(--border)' }} />
-
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <div>
-                <div style={{ fontWeight: 600 }}>{theme === 'dark' ? t('darkMode') : t('lightMode')}</div>
-                <div className="type-caption">Modern Heritage Finance</div>
-              </div>
-              <ThemeToggle />
-            </div>
-          </div>
-
-          <Button
-            variant="secondary"
-            size="lg"
-            leftIcon={<LogOut size={16} />}
-            onClick={() => {
-              setSettingsOpen(false);
-              handleLogout();
-            }}
-          >
-            {t('logout')}
-          </Button>
-        </div>
-      </Drawer>
-
-      <CommandPalette open={cmdOpen} onClose={() => setCmdOpen(false)} />
+          <CommandPalette open={cmdOpen} onClose={() => setCmdOpen(false)} />
+        </>
+      )}
     </div>
   );
 }

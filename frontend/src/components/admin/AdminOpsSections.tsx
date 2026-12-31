@@ -22,7 +22,8 @@ import {
   useUsersQuery,
 } from '../../hooks/useLedgerQueries';
 import { queryClient, queryKeys } from '../../lib/queryClient';
-import { formatDisplayDate, formatRelativeTime } from '../../lib/format';
+import { formatDisplayDate, formatIstDateTime, formatRelativeTime } from '../../lib/format';
+import { useNowTick } from '../../hooks/useNowTick';
 import { formatPaiseINR, toPaise } from '../../lib/money';
 import { useLanguage } from '../../context/LanguageContext';
 import { useToast } from '../../context/ToastContext';
@@ -112,6 +113,7 @@ export function AdminAutoRulesSection({ onOpenMembers }: { onOpenMembers: () => 
 export function AdminNotificationsSection() {
   const { t, language } = useLanguage();
   const { showToast } = useToast();
+  const nowMs = useNowTick();
 
   const membersQ = useFamilyMembersQuery();
   const usersQ = useUsersQuery();
@@ -248,8 +250,13 @@ export function AdminNotificationsSection() {
                 </div>
                 <div className="type-caption" style={{ marginTop: 3 }}>{n.message}</div>
               </div>
-              <span className="type-caption" style={{ flexShrink: 0 }}>
-                {formatRelativeTime(new Date(n.created_at).getTime(), language)}
+              <span
+                className="type-caption"
+                title={formatIstDateTime(n.created_at, language)}
+                style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+              >
+                {formatIstDateTime(n.created_at, language)} ·{' '}
+                {formatRelativeTime(n.created_at, language, { nowMs })}
               </span>
             </div>
           ))}
@@ -360,7 +367,7 @@ export function AdminNotificationsSection() {
 }
 
 export function AdminCashbookToolsSection() {
-  const { t } = useLanguage();
+  const { t, language } = useLanguage();
   const { showToast } = useToast();
   const navigate = useNavigate();
   const invalidateConsolidated = useInvalidateConsolidated();
@@ -549,6 +556,15 @@ export function AdminCashbookToolsSection() {
             key: 'span',
             header: t('colDate'),
             render: (b) => <span className="type-caption">{b.date_min || '—'} → {b.date_max || '—'}</span>,
+          },
+          {
+            key: 'uploadedAt',
+            header: t('adminAuditWhen'),
+            render: (b) => (
+              <span className="type-caption" style={{ whiteSpace: 'nowrap' }}>
+                {b.uploaded_at ? formatIstDateTime(b.uploaded_at, language) : '—'}
+              </span>
+            ),
           },
         ]}
         emptyState={<EmptyState icon={FileSpreadsheet} message={t('noResults')} />}

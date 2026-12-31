@@ -24,16 +24,21 @@ import {
   prefetchConsolidatedPortal,
 } from '../hooks/useLedgerQueries';
 import { formatCompactINR, formatDisplayDate, formatINR, formatRelativeTime } from '../lib/format';
+import { getIstHour } from '../lib/dateInput';
+import { useNowTick } from '../hooks/useNowTick';
 import { Button, IconButton } from '../components/ui/Button';
 import { Badge } from '../components/ui/Badge';
 import { Skeleton } from '../components/ui/Skeleton';
 import { Sparkline } from '../components/ui/Charts';
 import { Avatar } from '../components/ui/Avatar';
+import { useIsMobile } from '../hooks/useMediaQuery';
 
 export default function DashboardPage() {
   const { user, isAdmin } = useAuth();
   const { t, language } = useLanguage();
   const navigate = useNavigate();
+  const isMobile = useIsMobile();
+  const nowMs = useNowTick();
 
   const membersQ = useFamilyMembersQuery();
   const businessesQ = useBusinessesQuery();
@@ -57,7 +62,7 @@ export default function DashboardPage() {
   const canUploadCsv = isAdmin || Boolean(user?.can_upload_csv);
   const hasQuickActions = Boolean(firstAccessibleBusiness || firstAccessibleMember || canUploadCsv);
 
-  const hour = new Date().getHours();
+  const hour = getIstHour();
   const greeting =
     hour < 12 ? t('goodMorning') : hour < 17 ? t('goodAfternoon') : t('goodEvening');
 
@@ -82,6 +87,457 @@ export default function DashboardPage() {
   const assetCompact = formatCompactINR(summary?.total_asset ?? 0);
   const liabCompact = formatCompactINR(summary?.total_liability ?? 0);
 
+  if (isMobile) {
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+        {/* Compact 1-line Mobile Greeting + Inline Updated Caption */}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+          <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 8 }}>
+            <h1
+              style={{
+                fontFamily: 'var(--font-heading)',
+                fontSize: 'var(--mobile-font-title)',
+                fontWeight: 700,
+                lineHeight: 1.3,
+                color: 'var(--text-primary)',
+                minWidth: 0,
+                overflowWrap: 'anywhere',
+              }}
+            >
+              {greeting}, {user?.username}
+            </h1>
+            {lastUpdatedAt > 0 && (
+              <button
+                type="button"
+                onClick={handleManualRefresh}
+                style={{
+                  border: 'none',
+                  background: 'transparent',
+                  padding: 0,
+                  fontSize: '0.75rem',
+                  color: 'var(--text-muted)',
+                  whiteSpace: 'nowrap',
+                  flexShrink: 0,
+                  cursor: 'pointer',
+                }}
+              >
+                {formatRelativeTime(lastUpdatedAt, language, { mode: 'updated', nowMs })}
+              </button>
+            )}
+          </div>
+          <p
+            style={{
+              fontSize: '0.8125rem',
+              color: 'var(--text-secondary)',
+              lineHeight: 1.4,
+              whiteSpace: 'nowrap',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+            }}
+          >
+            {t('brandTagline')}
+          </p>
+        </div>
+
+        {/* Compact Mobile Hero Card (~188px height, NO duplicate full number) */}
+        <section
+          className="mh-hero-surface"
+          style={{ padding: '14px 16px', borderRadius: 'var(--mobile-card-radius)' }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+            <div style={{ minWidth: 0 }}>
+              <div
+                style={{
+                  fontSize: '0.75rem',
+                  fontWeight: 600,
+                  color: 'rgba(255,255,255,0.74)',
+                  lineHeight: 1.3,
+                }}
+              >
+                {t('familyNetPosition')}
+              </div>
+              {summaryQ.isLoading ? (
+                <Skeleton width={150} height={32} />
+              ) : (
+                <div
+                  className="tabular-nums"
+                  title={netCompact.full}
+                  style={{
+                    fontSize: 'var(--mobile-font-hero)',
+                    fontWeight: 700,
+                    lineHeight: 1.2,
+                    marginTop: 2,
+                  }}
+                >
+                  {netCompact.compact}
+                </div>
+              )}
+            </div>
+            <Sparkline data={[28, 31, 33, 36, 40, 44.6]} color="#D4A853" width={82} height={34} />
+          </div>
+
+          {/* 3-Column Mini Stats Row inside Hero */}
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
+              gap: 8,
+              marginTop: 12,
+              paddingTop: 10,
+              borderTop: '1px solid rgba(255,255,255,0.14)',
+            }}
+          >
+            <div title={cashCompact.full} style={{ minWidth: 0 }}>
+              <div style={{ fontSize: '0.75rem', color: 'rgba(255,255,255,0.7)', lineHeight: 1.3 }}>
+                {t('cashOnHand')}
+              </div>
+              <div className="tabular-nums" style={{ fontSize: '0.95rem', fontWeight: 700, whiteSpace: 'nowrap' }}>
+                {summaryQ.isLoading ? '—' : cashCompact.compact}
+              </div>
+            </div>
+
+            <div title={assetCompact.full} style={{ minWidth: 0 }}>
+              <div style={{ fontSize: '0.75rem', color: 'rgba(255,255,255,0.7)', lineHeight: 1.3 }}>
+                {t('totalAssets')}
+              </div>
+              <div className="tabular-nums" style={{ fontSize: '0.95rem', fontWeight: 700, whiteSpace: 'nowrap' }}>
+                {summaryQ.isLoading ? '—' : assetCompact.compact}
+              </div>
+            </div>
+
+            <div title={liabCompact.full} style={{ minWidth: 0 }}>
+              <div style={{ fontSize: '0.75rem', color: 'rgba(255,255,255,0.7)', lineHeight: 1.3 }}>
+                {t('totalLiabilities')}
+              </div>
+              <div className="tabular-nums" style={{ fontSize: '0.95rem', fontWeight: 700, whiteSpace: 'nowrap' }}>
+                {summaryQ.isLoading ? '—' : liabCompact.compact}
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* Quick Actions Horizontal Chips (Only if user has permission) */}
+        {hasQuickActions && (
+          <div className="mobile-chip-row">
+            {firstAccessibleBusiness && (
+              <button
+                type="button"
+                className="mobile-filter-chip active"
+                onClick={() => navigate(`/dashboard/business?biz=${firstAccessibleBusiness.id}&add=1`)}
+              >
+                <Plus size={14} />
+                <span>{t('addVoucher')}</span>
+              </button>
+            )}
+            {firstAccessibleMember && (
+              <button
+                type="button"
+                className="mobile-filter-chip"
+                onClick={() => navigate(`/dashboard/expenses?member=${firstAccessibleMember.id}&add=1`)}
+              >
+                <Plus size={14} />
+                <span>{t('addExpense')}</span>
+              </button>
+            )}
+            {canUploadCsv && (
+              <button
+                type="button"
+                className="mobile-filter-chip"
+                onClick={() => navigate('/dashboard/consolidated?upload=1')}
+              >
+                <Upload size={14} />
+                <span>{t('uploadCsv')}</span>
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Compact Module Rows (64-72px each so first row is visible above the fold) */}
+        <section style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <h2 style={{ fontFamily: 'var(--font-heading)', fontSize: '1rem', fontWeight: 700, color: 'var(--text-primary)' }}>
+            {t('modulesHeading')}
+          </h2>
+
+          <div className="mobile-list-surface">
+            <button
+              type="button"
+              onClick={() => navigate('/dashboard/business')}
+              className="mobile-entry-row"
+              style={{
+                width: '100%',
+                textAlign: 'left',
+                borderTop: 'none',
+                borderLeft: 'none',
+                borderRight: 'none',
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 12,
+                minHeight: 66,
+                cursor: 'pointer',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: 1 }}>
+                <div
+                  style={{
+                    width: 36,
+                    height: 36,
+                    borderRadius: 'var(--mobile-control-radius)',
+                    background: 'var(--asset-tint)',
+                    color: 'var(--asset)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    flexShrink: 0,
+                  }}
+                >
+                  <Briefcase size={18} strokeWidth={1.85} />
+                </div>
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ fontWeight: 700, fontSize: '0.92rem', color: 'var(--text-primary)', lineHeight: 1.35 }}>
+                    {t('navBusiness')}
+                  </div>
+                  <div className="type-caption" style={{ fontSize: '0.78rem' }}>
+                    {businesses.length} {t('activeUnits')}
+                  </div>
+                </div>
+              </div>
+              <ChevronRight size={18} color="var(--text-muted)" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => navigate('/dashboard/expenses')}
+              className="mobile-entry-row"
+              style={{
+                width: '100%',
+                textAlign: 'left',
+                borderTop: 'none',
+                borderLeft: 'none',
+                borderRight: 'none',
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 12,
+                minHeight: 66,
+                cursor: 'pointer',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: 1 }}>
+                <div
+                  style={{
+                    width: 36,
+                    height: 36,
+                    borderRadius: 'var(--mobile-control-radius)',
+                    background: 'var(--gold-tint)',
+                    color: 'var(--gold)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    flexShrink: 0,
+                  }}
+                >
+                  <Users size={18} strokeWidth={1.85} />
+                </div>
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ fontWeight: 700, fontSize: '0.92rem', color: 'var(--text-primary)', lineHeight: 1.35 }}>
+                    {t('navFamily')}
+                  </div>
+                  <div className="type-caption" style={{ fontSize: '0.78rem' }}>
+                    {members.length} {t('registeredMembers')}
+                  </div>
+                </div>
+              </div>
+              <ChevronRight size={18} color="var(--text-muted)" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => navigate('/dashboard/consolidated')}
+              className="mobile-entry-row"
+              style={{
+                width: '100%',
+                textAlign: 'left',
+                borderTop: 'none',
+                borderLeft: 'none',
+                borderRight: 'none',
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 12,
+                minHeight: 66,
+                cursor: 'pointer',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: 1 }}>
+                <div
+                  style={{
+                    width: 36,
+                    height: 36,
+                    borderRadius: 'var(--mobile-control-radius)',
+                    background: 'var(--income-tint)',
+                    color: 'var(--income)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    flexShrink: 0,
+                  }}
+                >
+                  <BookOpen size={18} strokeWidth={1.85} />
+                </div>
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ fontWeight: 700, fontSize: '0.92rem', color: 'var(--text-primary)', lineHeight: 1.35 }}>
+                    {t('navCashbook')}
+                  </div>
+                  <div className="type-caption tabular-nums" style={{ fontSize: '0.78rem' }}>
+                    {t('cashOnHand')}: {cashCompact.compact}
+                  </div>
+                </div>
+              </div>
+              <ChevronRight size={18} color="var(--text-muted)" />
+            </button>
+
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => navigate('/dashboard/admin')}
+                className="mobile-entry-row"
+                style={{
+                  width: '100%',
+                  textAlign: 'left',
+                  borderTop: 'none',
+                  borderLeft: 'none',
+                  borderRight: 'none',
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 12,
+                  minHeight: 66,
+                  cursor: 'pointer',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: 1 }}>
+                  <div
+                    style={{
+                      width: 36,
+                      height: 36,
+                      borderRadius: 'var(--mobile-control-radius)',
+                      background: 'var(--equity-tint)',
+                      color: 'var(--equity)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      flexShrink: 0,
+                    }}
+                  >
+                    <Shield size={18} strokeWidth={1.85} />
+                  </div>
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ fontWeight: 700, fontSize: '0.92rem', color: 'var(--text-primary)', lineHeight: 1.35 }}>
+                      {t('navAdmin')}
+                    </div>
+                    <div className="type-caption" style={{ fontSize: '0.78rem' }}>
+                      {t('roleAdmin')}
+                    </div>
+                  </div>
+                </div>
+                <ChevronRight size={18} color="var(--text-muted)" />
+              </button>
+            )}
+          </div>
+        </section>
+
+        {/* Dense Recent Cashbook Activity (3 items + See all) */}
+        <section style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <h2 style={{ fontFamily: 'var(--font-heading)', fontSize: '1rem', fontWeight: 700, color: 'var(--text-primary)' }}>
+              {t('recentActivity')}
+            </h2>
+            <button
+              type="button"
+              onClick={() => navigate('/dashboard/consolidated')}
+              style={{
+                border: 'none',
+                background: 'transparent',
+                color: 'var(--primary)',
+                fontSize: '0.82rem',
+                fontWeight: 700,
+                cursor: 'pointer',
+                padding: '6px 4px',
+              }}
+            >
+              {t('viewAll')}
+            </button>
+          </div>
+
+          <div className="mobile-list-surface">
+            {recentTxQ.isLoading ? (
+              <div style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <Skeleton height={44} />
+                <Skeleton height={44} />
+                <Skeleton height={44} />
+              </div>
+            ) : recentTx.length === 0 ? (
+              <div style={{ padding: 20, textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
+                {t('noResults')}
+              </div>
+            ) : (
+              recentTx.slice(0, 3).map((tx) => {
+                const isInflow = tx.inflow > 0;
+                const amt = isInflow ? tx.inflow : tx.outflow;
+                return (
+                  <div
+                    key={tx.id}
+                    onClick={() => navigate('/dashboard/consolidated')}
+                    className="mobile-entry-row"
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                      minHeight: 58,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div
+                        style={{
+                          fontWeight: 600,
+                          fontSize: '0.875rem',
+                          color: 'var(--text-primary)',
+                          whiteSpace: 'nowrap',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                        }}
+                      >
+                        {tx.description || tx.primary_account}
+                      </div>
+                      <div className="type-caption" style={{ fontSize: '0.75rem' }}>
+                        {formatDisplayDate(tx.date, language)} · {tx.business_stream}
+                      </div>
+                    </div>
+                    <div
+                      className="tabular-nums"
+                      style={{
+                        fontWeight: 700,
+                        fontSize: '0.88rem',
+                        color: isInflow ? 'var(--income)' : 'var(--expense)',
+                        whiteSpace: 'nowrap',
+                        flexShrink: 0,
+                      }}
+                    >
+                      {formatINR(isInflow ? amt : -amt, { showSign: true })}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </section>
+      </div>
+    );
+  }
+
   return (
     <div className="page-stack animate-fade-in">
       {/* Greeting & Freshness Row */}
@@ -96,7 +552,7 @@ export default function DashboardPage() {
         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
           {lastUpdatedAt > 0 && (
             <span className="type-caption" style={{ fontSize: '0.78rem' }}>
-              {formatRelativeTime(lastUpdatedAt, language)}
+              {formatRelativeTime(lastUpdatedAt, language, { mode: 'updated', nowMs })}
             </span>
           )}
           <IconButton

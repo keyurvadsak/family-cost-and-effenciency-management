@@ -1,6 +1,26 @@
 import datetime
-from pydantic import BaseModel, Field
-from typing import List, Optional, Dict, Any, Union
+from pydantic import BaseModel, Field, PlainSerializer
+from typing import Annotated, List, Optional, Dict, Any, Union
+
+
+def serialize_utc_datetime(dt: datetime.datetime) -> str:
+    """Serialize DB naive UTC timestamps with an explicit 'Z' suffix so clients parse as UTC."""
+    if dt.tzinfo is None:
+        utc_dt = dt.replace(tzinfo=datetime.timezone.utc)
+    else:
+        utc_dt = dt.astimezone(datetime.timezone.utc)
+    return utc_dt.isoformat().replace("+00:00", "Z")
+
+
+def ist_today() -> datetime.date:
+    """Return current calendar date in IST (Asia/Kolkata, UTC+05:30)."""
+    return (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=5, minutes=30)).date()
+
+
+UtcDatetime = Annotated[
+    datetime.datetime,
+    PlainSerializer(serialize_utc_datetime, return_type=str, when_used="always"),
+]
 
 # Authentication Token schemas
 class Token(BaseModel):
@@ -38,8 +58,8 @@ class UserResponse(BaseModel):
     role: str
     is_active: bool = True
     can_upload_csv: bool = False
-    last_active_at: Optional[datetime.datetime] = None
-    created_at: datetime.datetime
+    last_active_at: Optional[UtcDatetime] = None
+    created_at: UtcDatetime
 
     class Config:
         from_attributes = True
@@ -83,7 +103,7 @@ class FamilyMemberResponse(BaseModel):
     expense_notify_user_ids: List[int] = []
     cashbook_accounts: List[str] = []
     mention_keywords: List[str] = []
-    created_at: datetime.datetime
+    created_at: UtcDatetime
 
     class Config:
         from_attributes = True
@@ -94,7 +114,7 @@ class FamilyExpenseCreate(BaseModel):
     amount: float = Field(gt=0)
     category: str = "ઘરખર્ચ"
     description: Optional[str] = None
-    date: datetime.date = Field(default_factory=datetime.date.today)
+    date: datetime.date = Field(default_factory=ist_today)
 
 class FamilyExpenseResponse(BaseModel):
     id: int
@@ -104,7 +124,7 @@ class FamilyExpenseResponse(BaseModel):
     description: Optional[str]
     date: datetime.date
     added_by: Optional[int]
-    created_at: datetime.datetime
+    created_at: UtcDatetime
 
     class Config:
         from_attributes = True
@@ -135,7 +155,7 @@ class NotificationResponse(BaseModel):
     kind: str
     action_url: Optional[str] = None
     is_read: bool
-    created_at: datetime.datetime
+    created_at: UtcDatetime
 
     class Config:
         from_attributes = True
@@ -167,7 +187,7 @@ class BusinessResponse(BaseModel):
     custom_columns: List[Union[str, Dict[str, Any]]]
     is_archived: bool = False
     records_count: int = 0
-    created_at: datetime.datetime
+    created_at: UtcDatetime
 
     class Config:
         from_attributes = True
@@ -175,7 +195,7 @@ class BusinessResponse(BaseModel):
 # Business Record schemas
 class BusinessRecordCreate(BaseModel):
     business_id: int
-    date: datetime.date = Field(default_factory=datetime.date.today)
+    date: datetime.date = Field(default_factory=ist_today)
     cost: float = Field(default=0.0, ge=0)
     revenue: float = Field(default=0.0, ge=0)
     expenses: float = Field(default=0.0, ge=0)
@@ -190,7 +210,7 @@ class BusinessRecordResponse(BaseModel):
     expenses: float
     custom_data: Dict[str, Any]
     added_by: Optional[int]
-    created_at: datetime.datetime
+    created_at: UtcDatetime
 
     class Config:
         from_attributes = True
@@ -199,7 +219,7 @@ class BusinessRecordResponse(BaseModel):
 class BusinessInvestmentCreate(BaseModel):
     business_id: int
     person_name: str
-    date: datetime.date = Field(default_factory=datetime.date.today)
+    date: datetime.date = Field(default_factory=ist_today)
     amount: float = Field(gt=0)
     type: str # "INVESTMENT" or "WITHDRAWAL"
 
@@ -211,7 +231,7 @@ class BusinessInvestmentResponse(BaseModel):
     amount: float
     type: str
     added_by: Optional[int]
-    created_at: datetime.datetime
+    created_at: UtcDatetime
 
     class Config:
         from_attributes = True
@@ -246,7 +266,7 @@ class ConsolidatedTransactionResponse(BaseModel):
     financial_year: str
     source_batch: Optional[str] = None
     added_by: Optional[int] = None
-    created_at: datetime.datetime
+    created_at: UtcDatetime
     splits: List[ConsolidatedSplitResponse] = []
 
     class Config:
@@ -296,7 +316,7 @@ class FinancialYearResponse(BaseModel):
     is_locked: bool = False
     is_default: bool = False
     entries_count: int = 0
-    created_at: datetime.datetime
+    created_at: UtcDatetime
 
     class Config:
         from_attributes = True
@@ -321,7 +341,7 @@ class AuditLogResponse(BaseModel):
     entity_label: Optional[str] = None
     before_data: Optional[Dict[str, Any]] = None
     after_data: Optional[Dict[str, Any]] = None
-    created_at: datetime.datetime
+    created_at: UtcDatetime
 
     class Config:
         from_attributes = True

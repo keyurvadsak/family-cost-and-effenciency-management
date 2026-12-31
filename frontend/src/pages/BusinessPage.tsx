@@ -34,7 +34,7 @@ import {
   prefetchBusinessDetail,
   useFinancialYearsQuery,
 } from '../hooks/useLedgerQueries';
-import { isDateWithinBounds } from '../lib/dateFilters';
+import { getDefaultCurrentFinancialYear, isDateWithinBounds, type PeriodSelection } from '../lib/dateFilters';
 import { PeriodFilterControl, usePeriodFilterState } from '../components/ui/PeriodFilterControl';
 import {
   normalizeCustomColumns,
@@ -47,19 +47,33 @@ import { ManageColumnsDrawer } from '../components/business/ManageColumnsDrawer'
 import {
   exportToCSV,
   formatDisplayDate,
+  formatFyLabel,
   formatINR,
+  formatMonthHeader,
   formatRelativeTime,
 } from '../lib/format';
 import { formatPaiseINR, toPaise } from '../lib/money';
 import { isSnapshotDirty } from '../lib/dirtyState';
 import { getIstTodayIso } from '../lib/dateInput';
+import { useNowTick } from '../hooks/useNowTick';
 import { Button, IconButton } from '../components/ui/Button';
 import {
   AmountInput,
   DatePickerWithPresets,
+  DateRange,
   Input,
   SearchableCombobox,
 } from '../components/ui/FormControls';
+import {
+  FilterSheet,
+  KpiStrip,
+  MobileFab,
+  MobileFilterChipRow,
+  MobileMonthHeader,
+  MobileSearchFilterRow,
+  VoucherRow,
+  useMobileHeader,
+} from '../components/mobile';
 import { Badge } from '../components/ui/Badge';
 import { KpiTile } from '../components/ui/KpiTile';
 import { SegmentedTabs } from '../components/ui/SegmentedTabs';
@@ -83,7 +97,15 @@ export default function BusinessPage() {
   const { showToast } = useToast();
   const { t, language } = useLanguage();
   const isMobile = useIsMobile();
+  const nowMs = useNowTick();
+  const { setSubHeader } = useMobileHeader();
   const [searchParams, setSearchParams] = useSearchParams();
+  const [mobileFilterOpen, setMobileFilterOpen] = useState(false);
+  const [draftPeriod, setDraftPeriod] = useState<PeriodSelection>('all');
+  const [draftStart, setDraftStart] = useState('');
+  const [draftEnd, setDraftEnd] = useState('');
+  const [draftView, setDraftView] = useState<'cards' | 'table'>('cards');
+  const [mobileActionRecId, setMobileActionRecId] = useState<number | null>(null);
 
   const bizIdParam = searchParams.get('biz');
   const addParam = searchParams.get('add');
@@ -370,6 +392,95 @@ export default function BusinessPage() {
     () => [...processedRecords].reverse().slice(-8).map((r) => r.profit),
     [processedRecords]
   );
+
+  const groupedMobileVouchers = useMemo(() => {
+    const map = new Map<string, typeof processedRecords>();
+    processedRecords.forEach((r) => {
+      const ym = (r.date || '').slice(0, 7) || 'unknown';
+      const arr = map.get(ym);
+      if (arr) arr.push(r);
+      else map.set(ym, [r]);
+    });
+    return Array.from(map.entries()).map(([ym, rows]) => ({
+      ym,
+      label: formatMonthHeader(ym, language),
+      rows,
+      profit: rows.reduce((s, r) => s + r.profit, 0),
+    }));
+  }, [processedRecords, language]);
+
+  const activePeriodChipLabel = useMemo(() => {
+    if (periodFilter === 'all') return t('periodAll');
+    if (periodFilter === 'by_date') {
+      if (filterStartDate && filterEndDate) {
+        return `${formatDisplayDate(filterStartDate, language)} - ${formatDisplayDate(filterEndDate, language)}`;
+      }
+      return t('periodByDate');
+    }
+    if (periodFilter.startsWith('fy:')) {
+      const fyId = Number(periodFilter.slice(3));
+      const fy = latestFourFys.find((x) => x.id === fyId);
+      if (fy) return formatFyLabel(fy.label);
+    }
+    return t('periodFilterTitle');
+  }, [periodFilter, filterStartDate, filterEndDate, latestFourFys, language, t]);
+
+  const openMobileFilters = () => {
+    setDraftPeriod(periodFilter);
+    setDraftStart(filterStartDate);
+    setDraftEnd(filterEndDate);
+    setDraftView(viewMode);
+    setMobileFilterOpen(true);
+  };
+
+  useEffect(() => {
+    if (isMobile && currentBiz) {
+      const opName =
+        allUsers.find((u) => u.id === currentBiz.manager_id)?.username || t('allMembers');
+      const actions = [
+        {
+          label: t('refresh'),
+          icon: <RefreshCw size={17} />,
+          onClick: () => {
+            void recordsQ.refetch();
+            void investmentsQ.refetch();
+          },
+        },
+        {
+          label: t('print'),
+          icon: <Printer size={17} />,
+          onClick: () => window.print(),
+        },
+        {
+          label: t('exportCsv'),
+          icon: <BookOpen size={17} />,
+          onClick: () =>
+            exportToCSV(
+              `${currentBiz.name}-ledger.csv`,
+              [t('colDate'), t('colSales'), t('colPurchase'), t('colExpense'), t('colNetProfit')],
+              processedRecords.map((r) => [r.date, r.revenue, r.cost, r.expenses, r.profit])
+            ),
+        },
+      ];
+      if (isAdmin) {
+        actions.push({
+          label: t('newColumn'),
+          icon: <Plus size={17} />,
+          onClick: () => setShowAddColumnDrawer(true),
+        });
+      }
+      setSubHeader({
+        title: currentBiz.name,
+        subtitle: `${t('operator')}: ${opName}`,
+        onBack: clearBiz,
+        overflowActions: actions,
+      });
+      return () => setSubHeader(null);
+    }
+    setSubHeader(null);
+    return undefined;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isMobile, currentBiz?.id, currentBiz?.name, currentBiz?.manager_id, allUsers.length, isAdmin, language]);
 
   // Handlers
   const handleOpenAddRecord = () => {
@@ -928,6 +1039,80 @@ export default function BusinessPage() {
 
   // ═══════ VIEW 1: BUSINESS PORTAL ═══════
   if (!currentBiz) {
+    if (isMobile) {
+      return (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div>
+            <h1 style={{ fontFamily: 'var(--font-heading)', fontSize: 'var(--mobile-font-title)', fontWeight: 700, lineHeight: 1.3 }}>
+              {t('businessPortalTitle')}
+            </h1>
+            <p className="type-caption" style={{ fontSize: '0.8125rem' }}>{t('businessPortalSubtitle')}</p>
+          </div>
+
+          {businesses.length === 0 ? (
+            <div className="mh-card">
+              <EmptyState icon={Briefcase} message={t('noResults')} />
+            </div>
+          ) : (
+            <div className="mobile-list-surface">
+              {businesses.map((biz) => {
+                const manager = allUsers.find((u) => u.id === biz.manager_id);
+                return (
+                  <button
+                    key={biz.id}
+                    type="button"
+                    onClick={() => selectBiz(biz)}
+                    className="mobile-entry-row"
+                    style={{
+                      width: '100%',
+                      textAlign: 'left',
+                      borderTop: 'none',
+                      borderLeft: 'none',
+                      borderRight: 'none',
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                      minHeight: 68,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: 1 }}>
+                      <div
+                        style={{
+                          width: 36,
+                          height: 36,
+                          borderRadius: 'var(--mobile-control-radius)',
+                          background: 'var(--asset-tint)',
+                          color: 'var(--asset)',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          flexShrink: 0,
+                        }}
+                      >
+                        <Briefcase size={18} strokeWidth={1.8} />
+                      </div>
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ fontWeight: 700, fontSize: '0.94rem', color: 'var(--text-primary)', lineHeight: 1.35, overflowWrap: 'anywhere' }}>
+                          {biz.name}
+                        </div>
+                        <div className="type-caption" style={{ fontSize: '0.78rem', overflowWrap: 'anywhere' }}>
+                          {t('operator')}: {manager ? manager.username : t('allMembers')}
+                          {biz.description ? ` · ${biz.description}` : ''}
+                        </div>
+                      </div>
+                    </div>
+                    <ChevronRight size={18} color="var(--text-muted)" />
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      );
+    }
+
     return (
       <div className="page-stack animate-fade-in">
         <div className="toolbar-row">
@@ -1043,14 +1228,15 @@ export default function BusinessPage() {
           </div>
         </div>
         <div style={{ textAlign: 'right', fontSize: '8.5pt', color: '#4B5A63' }}>
-          <div>{formatDisplayDate(new Date().toISOString().split('T')[0], language)}</div>
+          <div>{formatDisplayDate(getIstTodayIso(), language)}</div>
           <div>
             {t('operator')}: {allUsers.find((u) => u.id === currentBiz.manager_id)?.username || t('allMembers')}
           </div>
         </div>
       </div>
 
-      {/* Top Header */}
+      {/* Top Header (Desktop / Tablet only — Mobile uses MobileAppBar sub-header) */}
+      {!isMobile && (
       <div className="toolbar-row no-print">
         <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
           <Button variant="secondary" size="sm" leftIcon={<ArrowLeft size={15} />} onClick={clearBiz}>
@@ -1070,7 +1256,7 @@ export default function BusinessPage() {
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           {recordsQ.dataUpdatedAt > 0 && (
             <span className="type-caption hide-on-mobile">
-              {formatRelativeTime(recordsQ.dataUpdatedAt, language)}
+              {formatRelativeTime(recordsQ.dataUpdatedAt, language, { mode: 'updated', nowMs })}
             </span>
           )}
           <IconButton
@@ -1092,9 +1278,488 @@ export default function BusinessPage() {
           )}
         </div>
       </div>
+      )}
 
       {recordsQ.isLoading ? (
-        <PageSkeleton cards={5} rows={6} />
+        <PageSkeleton cards={isMobile ? 2 : 5} rows={6} />
+      ) : isMobile ? (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          {/* Horizontal Snap-Scroll Compact KPI Strip */}
+          <KpiStrip
+            variant="strip"
+            items={[
+              {
+                id: 'sales',
+                label: t('colSalesShort'),
+                value: totalRev,
+                deltaLabel: `${processedRecords.length}`,
+                deltaTone: 'income',
+                valueColor: 'var(--income)',
+              },
+              {
+                id: 'padtar',
+                label: t('padtarShort'),
+                value: totalPadtar,
+                deltaLabel: `${padtarRatio.toFixed(0)}%`,
+                deltaTone: 'expense',
+              },
+              {
+                id: 'profit',
+                label: t('colNetProfitShort'),
+                value: netProfit,
+                showSign: true,
+                deltaLabel: `${netMargin.toFixed(0)}%`,
+                deltaTone: netProfit >= 0 ? 'income' : 'expense',
+                valueColor: netProfit >= 0 ? 'var(--income)' : 'var(--expense)',
+              },
+              {
+                id: 'prod',
+                label: t('colProductionShort'),
+                value: totalProduction,
+                isCurrency: false,
+                displayOverride: totalProduction > 0 ? qtyFormatter.format(totalProduction) : '–',
+              },
+              {
+                id: 'ppu',
+                label: t('colProfitPerProdShort'),
+                value: overallProfitPerProduction ?? 0,
+                showSign: true,
+                displayOverride: overallProfitPerProduction === null ? '–' : undefined,
+                valueColor:
+                  overallProfitPerProduction === null
+                    ? undefined
+                    : overallProfitPerProduction >= 0
+                      ? 'var(--income)'
+                      : 'var(--expense)',
+              },
+            ]}
+          />
+
+          {/* Scrollable Edge-Faded Tabs */}
+          <div className="mobile-tabs-scroller no-print" role="tablist">
+            {(
+              [
+                { value: 'ledger', label: t('tabLedger') },
+                { value: 'pl_statement', label: t('tabPL') },
+                { value: 'capital', label: t('tabCapital') },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.value}
+                type="button"
+                role="tab"
+                aria-selected={activeTab === tab.value}
+                className={`mobile-tab-pill ${activeTab === tab.value ? 'active' : ''}`}
+                onClick={() => setActiveTab(tab.value)}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+
+          {/* Mobile Tab 1: Dense Ledger List / Horizontal Table */}
+          {activeTab === 'ledger' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <MobileSearchFilterRow
+                search={searchQuery}
+                onSearchChange={setSearchQuery}
+                searchPlaceholder={t('searchVouchers')}
+                activeFilterCount={
+                  (periodFilter !== 'all' ? 1 : 0) + (viewMode === 'table' ? 1 : 0)
+                }
+                onOpenFilters={openMobileFilters}
+              />
+
+              <MobileFilterChipRow
+                chips={[
+                  {
+                    id: 'period',
+                    label: activePeriodChipLabel,
+                    active: true,
+                    hasDropdown: true,
+                    onClick: openMobileFilters,
+                  },
+                ]}
+                rightSlot={
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                    {recordsQ.dataUpdatedAt > 0 && (
+                      <span className="type-caption" style={{ fontSize: '0.72rem', whiteSpace: 'nowrap' }}>
+                        {formatRelativeTime(recordsQ.dataUpdatedAt, language, { mode: 'updated', nowMs })}
+                      </span>
+                    )}
+                    <div className="mh-segmented-pill" style={{ padding: 2 }}>
+                      <button
+                        type="button"
+                        aria-label={t('viewCards')}
+                        className={`mh-segmented-pill-btn ${viewMode === 'cards' ? 'active' : ''}`}
+                        style={{ minHeight: 28, padding: '0 8px' }}
+                        onClick={() => setViewMode('cards')}
+                      >
+                        <LayoutGrid size={14} />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={t('viewTable')}
+                        className={`mh-segmented-pill-btn ${viewMode === 'table' ? 'active' : ''}`}
+                        style={{ minHeight: 28, padding: '0 8px' }}
+                        onClick={() => setViewMode('table')}
+                      >
+                        <TableIcon size={14} />
+                      </button>
+                    </div>
+                  </div>
+                }
+              />
+
+              {processedRecords.length === 0 ? (
+                <div className="mh-card">
+                  <EmptyState
+                    icon={BookOpen}
+                    message={t('noResults')}
+                    actionLabel={canManage ? t('voucherEntry') : undefined}
+                    onAction={canManage ? handleOpenAddRecord : undefined}
+                  />
+                </div>
+              ) : viewMode === 'cards' ? (
+                <div className="mobile-list-surface">
+                  {groupedMobileVouchers.map((grp) => (
+                    <div key={grp.ym}>
+                      <MobileMonthHeader
+                        label={grp.label}
+                        count={grp.rows.length}
+                        rightText={formatINR(grp.profit, { showSign: true })}
+                        rightColor={grp.profit >= 0 ? 'var(--income)' : 'var(--expense)'}
+                      />
+                      {grp.rows.map((r) => (
+                        <VoucherRow
+                          key={r.id}
+                          row={{
+                            id: r.id,
+                            date: r.date,
+                            revenue: r.revenue,
+                            cost: r.cost,
+                            expenses: r.expenses,
+                            profit: r.profit,
+                            margin: r.margin,
+                            production: r.production,
+                            profitPerProduction: r.profitPerProduction,
+                            extraEntries: r.extraEntries,
+                            verified: true,
+                          }}
+                          canManage={canManage}
+                          onInspect={() => setInspectRecord(r)}
+                          onOpenMenu={() => setMobileActionRecId(r.id)}
+                        />
+                      ))}
+                    </div>
+                  ))}
+
+                  {/* Compact Bottom Totals Strip */}
+                  <div
+                    style={{
+                      padding: '10px 12px',
+                      background: 'var(--bg-subtle)',
+                      borderTop: '1px solid var(--border)',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: 8,
+                    }}
+                  >
+                    <span style={{ fontWeight: 700, fontSize: '0.8rem' }}>
+                      {t('totalsRow')} ({processedRecords.length})
+                    </span>
+                    <span
+                      className="tabular-nums"
+                      style={{
+                        fontWeight: 800,
+                        fontSize: '0.9rem',
+                        color: netProfit >= 0 ? 'var(--income)' : 'var(--expense)',
+                      }}
+                    >
+                      {formatINR(netProfit, { showSign: true })}
+                    </span>
+                  </div>
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <span className="type-caption" style={{ fontSize: '0.75rem' }}>
+                    {t('swipeTableHint')} →
+                  </span>
+                  <div className="mobile-h-table-wrap">
+                    <table className="mobile-h-table">
+                      <thead>
+                        <tr>
+                          <th>{t('colDate')}</th>
+                          <th style={{ textAlign: 'right' }}>{t('colSalesShort')}</th>
+                          <th style={{ textAlign: 'right' }}>{t('colPurchaseShort')}</th>
+                          <th style={{ textAlign: 'right' }}>{t('colExpenseShort')}</th>
+                          {totalProduction > 0 && <th style={{ textAlign: 'right' }}>{t('colProductionShort')}</th>}
+                          <th style={{ textAlign: 'right' }}>{t('colNetProfitShort')}</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {processedRecords.map((r) => (
+                          <tr key={r.id} onClick={() => setInspectRecord(r)}>
+                            <td style={{ fontWeight: 600 }}>{formatDisplayDate(r.date, language)}</td>
+                            <td className="tabular-nums text-credit" style={{ textAlign: 'right' }}>
+                              {r.revenue > 0 ? formatINR(r.revenue) : '–'}
+                            </td>
+                            <td className="tabular-nums" style={{ textAlign: 'right' }}>
+                              {r.cost > 0 ? formatINR(r.cost) : '–'}
+                            </td>
+                            <td className="tabular-nums text-debit" style={{ textAlign: 'right' }}>
+                              {r.expenses > 0 ? formatINR(r.expenses) : '–'}
+                            </td>
+                            {totalProduction > 0 && (
+                              <td className="tabular-nums" style={{ textAlign: 'right' }}>
+                                {r.production > 0 ? qtyFormatter.format(r.production) : '–'}
+                              </td>
+                            )}
+                            <td
+                              className="tabular-nums"
+                              style={{
+                                textAlign: 'right',
+                                fontWeight: 700,
+                                color: r.profit >= 0 ? 'var(--income)' : 'var(--expense)',
+                              }}
+                            >
+                              {formatINR(r.profit, { showSign: true })}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {activeTab === 'pl_statement' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div className="mh-card" style={{ padding: 14 }}>
+                <h3 className="type-h2" style={{ marginBottom: 10 }}>{t('tabPL')}</h3>
+                <BarComparisonChart
+                  data={[...processedRecords]
+                    .reverse()
+                    .slice(-6)
+                    .map((r) => ({
+                      label: formatDisplayDate(r.date, language).slice(0, 6),
+                      income: r.revenue,
+                      expense: r.cost + r.expenses,
+                    }))}
+                />
+              </div>
+              <div className="mh-card" style={{ padding: 14 }}>
+                <h3 className="type-h2" style={{ marginBottom: 10 }}>{t('grossProfit')} & {t('netProfit')}</h3>
+                <WaterfallChart
+                  steps={[
+                    { label: t('monthlySales'), value: totalRev, tone: 'income' },
+                    { label: t('purchasesCogs'), value: totalPurchases, tone: 'expense' },
+                    { label: t('grossProfit'), value: grossProfit, tone: 'neutral' },
+                    { label: t('operatingExpense'), value: totalOperatingExp, tone: 'expense' },
+                    { label: t('netProfit'), value: netProfit, tone: 'neutral' },
+                  ]}
+                />
+              </div>
+            </div>
+          )}
+
+          {activeTab === 'capital' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  <Badge tone="income">{t('invested')}: {formatINR(totalInvested)}</Badge>
+                  <Badge tone="expense">{t('withdrawn')}: {formatINR(totalWithdrawn)}</Badge>
+                </div>
+                {canManage && (
+                  <Button variant="primary" size="sm" leftIcon={<Plus size={14} />} onClick={openNewInvDrawer}>
+                    {t('addCapitalEntry')}
+                  </Button>
+                )}
+              </div>
+              {investments.length === 0 ? (
+                <div className="mh-card"><EmptyState icon={Coins} message={t('noResults')} /></div>
+              ) : (
+                <div className="mobile-list-surface">
+                  {investments.map((i) => (
+                    <div key={i.id} className="mobile-entry-row" style={{ minHeight: 58 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                        <span style={{ fontWeight: 700, fontSize: '0.88rem' }}>{i.person_name}</span>
+                        <span
+                          className={`tabular-nums ${i.type === 'INVESTMENT' ? 'text-credit' : 'text-debit'}`}
+                          style={{ fontWeight: 700 }}
+                        >
+                          {formatINR(i.type === 'INVESTMENT' ? i.amount : -i.amount, { showSign: true })}
+                        </span>
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <span className="type-caption">{formatDisplayDate(i.date, language)}</span>
+                        {canManage && (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteInvId(i.id)}
+                            style={{ border: 'none', background: 'transparent', color: 'var(--expense)', fontSize: '0.78rem', fontWeight: 600, padding: 4 }}
+                          >
+                            {t('delete')}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {canManage && activeTab === 'ledger' && (
+            <MobileFab label={t('newEntryShort')} onClick={handleOpenAddRecord} />
+          )}
+
+          {/* Mobile Row Action Sheet */}
+          <Drawer
+            open={Boolean(mobileActionRecId)}
+            onClose={() => setMobileActionRecId(null)}
+            title={
+              mobileActionRecId
+                ? formatDisplayDate(
+                    processedRecords.find((x) => x.id === mobileActionRecId)?.date,
+                    language
+                  )
+                : ''
+            }
+          >
+            {(() => {
+              const targetRec = processedRecords.find((x) => x.id === mobileActionRecId);
+              if (!targetRec) return null;
+              return (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <button
+                    type="button"
+                    className="mh-menu-item mh-option-row"
+                    style={{ justifyContent: 'flex-start', gap: 12 }}
+                    onClick={() => {
+                      setMobileActionRecId(null);
+                      handleOpenEditRecord(targetRec);
+                    }}
+                  >
+                    <Edit3 size={16} />
+                    <span>{t('edit')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="mh-menu-item mh-option-row mh-menu-item-danger"
+                    style={{ justifyContent: 'flex-start', gap: 12 }}
+                    onClick={() => {
+                      setMobileActionRecId(null);
+                      setConfirmDeleteRecId(targetRec.id);
+                    }}
+                  >
+                    <Trash2 size={16} />
+                    <span>{t('delete')}</span>
+                  </button>
+                </div>
+              );
+            })()}
+          </Drawer>
+
+          {/* Mobile Filter Bottom Sheet */}
+          <FilterSheet
+            open={mobileFilterOpen}
+            onClose={() => setMobileFilterOpen(false)}
+            onReset={() => {
+              const defFy = getDefaultCurrentFinancialYear(latestFourFys) || latestFourFys[0];
+              setPeriodFilter(defFy ? (`fy:${defFy.id}` as PeriodSelection) : 'all');
+              setFilterStartDate('');
+              setFilterEndDate('');
+              setViewMode('cards');
+              setMobileFilterOpen(false);
+            }}
+            onApply={() => {
+              setPeriodFilter(draftPeriod);
+              setFilterStartDate(draftStart);
+              setFilterEndDate(draftEnd);
+              setViewMode(draftView);
+              setMobileFilterOpen(false);
+            }}
+          >
+            <div>
+              <div className="mh-label" style={{ marginBottom: 8 }}>{t('periodFilterTitle')}</div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {latestFourFys.map((fy) => {
+                  const key = `fy:${fy.id}` as PeriodSelection;
+                  const active = draftPeriod === key;
+                  return (
+                    <button
+                      key={fy.id}
+                      type="button"
+                      className={`mh-menu-item mh-option-row ${active ? 'active' : ''}`}
+                      onClick={() => setDraftPeriod(key)}
+                    >
+                      <span>{formatFyLabel(fy.label)}</span>
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  className={`mh-menu-item mh-option-row ${draftPeriod === 'all' ? 'active' : ''}`}
+                  onClick={() => setDraftPeriod('all')}
+                >
+                  <span>{t('periodAll')}</span>
+                </button>
+                <button
+                  type="button"
+                  className={`mh-menu-item mh-option-row ${draftPeriod === 'by_date' ? 'active' : ''}`}
+                  onClick={() => {
+                    if (!draftStart && !draftEnd) {
+                      const today = getIstTodayIso();
+                      setDraftStart(`${today.slice(0, 8)}01`);
+                      setDraftEnd(today);
+                    }
+                    setDraftPeriod('by_date');
+                  }}
+                >
+                  <span>{t('periodByDate')}</span>
+                </button>
+              </div>
+              {draftPeriod === 'by_date' && (
+                <div style={{ marginTop: 10 }}>
+                  <DateRange
+                    startDate={draftStart}
+                    endDate={draftEnd}
+                    onStartChange={setDraftStart}
+                    onEndChange={setDraftEnd}
+                    fromLabel={t('fyStartLabel')}
+                    toLabel={t('fyEndLabel')}
+                  />
+                </div>
+              )}
+            </div>
+
+            <div>
+              <div className="mh-label" style={{ marginBottom: 8 }}>{t('viewCards')} / {t('viewTable')}</div>
+              <div className="mh-segmented-pill">
+                <button
+                  type="button"
+                  className={`mh-segmented-pill-btn ${draftView === 'cards' ? 'active' : ''}`}
+                  onClick={() => setDraftView('cards')}
+                >
+                  <LayoutGrid size={14} />
+                  <span>{t('viewCards')}</span>
+                </button>
+                <button
+                  type="button"
+                  className={`mh-segmented-pill-btn ${draftView === 'table' ? 'active' : ''}`}
+                  onClick={() => setDraftView('table')}
+                >
+                  <TableIcon size={14} />
+                  <span>{t('viewTable')}</span>
+                </button>
+              </div>
+            </div>
+          </FilterSheet>
+        </div>
       ) : (
         <>
           {/* 5 Equal KPI Tiles (Ordered by Priority: Sales -> Padtar -> Net Profit -> Production -> Profit/Production) */}

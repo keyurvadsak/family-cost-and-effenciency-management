@@ -1,6 +1,7 @@
 import { useCallback, useMemo, useState } from 'react';
 import type { FinancialYear } from '../../api';
 import { getIstTodayIso } from '../../lib/dateInput';
+import { formatFyLabel } from '../../lib/format';
 import {
   getDefaultCurrentFinancialYear,
   getLatestFourFinancialYears,
@@ -111,7 +112,7 @@ export function PeriodFilterControl({
         <Select value={selection} onChange={(e) => handleSelectChange(e.target.value)}>
           {latestFour.map((fy) => (
             <option key={fy.id} value={`fy:${fy.id}`}>
-              {fy.label}
+              {formatFyLabel(fy.label)}
             </option>
           ))}
           <option value="all">{allLabel}</option>

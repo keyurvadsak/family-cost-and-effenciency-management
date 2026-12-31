@@ -6,10 +6,11 @@ export interface BadgeProps {
   tone?: BadgeTone;
   children: React.ReactNode;
   className?: string;
+  style?: React.CSSProperties;
 }
 
-export function Badge({ tone = 'neutral', children, className = '' }: BadgeProps) {
-  return <span className={`mh-badge mh-badge-${tone} ${className}`}>{children}</span>;
+export function Badge({ tone = 'neutral', children, className = '', style }: BadgeProps) {
+  return <span className={`mh-badge mh-badge-${tone} ${className}`} style={style}>{children}</span>;
 }
 
 export function accountTypeTone(type?: string): BadgeTone {
