@@ -189,3 +189,31 @@
   --shadow-lg: 0 20px 44px -8px rgba(0, 0, 0, 0.6);
   --shadow-focus: 0 0 0 3px rgba(212, 168, 83, 0.25);
 }
+
+/* Mobile-First Design Tokens (< 768px) */
+@media (max-width: 767px) {
+  :root {
+    --mobile-gutter: 16px;
+    --mobile-card-pad: 12px;
+    --mobile-card-radius: 14px;
+    --mobile-control-radius: 10px;
+    --mobile-appbar-height: 52px;
+    --mobile-bottom-nav-height: 56px;
+    --mobile-font-body: 0.875rem;      /* 14px */
+    --mobile-font-secondary: 0.8125rem; /* 13px */
+    --mobile-font-caption: 0.75rem;     /* 12px */
+    --mobile-font-input: 1rem;          /* 16px prevents iOS zoom */
+    --mobile-font-appbar: 1.0625rem;    /* 17px */
+    --mobile-font-title: 1.25rem;       /* 20px */
+    --mobile-font-hero: 1.75rem;        /* 28px */
+    --mobile-font-kpi: 1.125rem;        /* 18px */
+    --topbar-height: 52px;
+    --bottom-nav-height: 56px;
+  }
+}
+
+@media (max-width: 340px) {
+  :root {
+    --mobile-gutter: 12px;
+  }
+}

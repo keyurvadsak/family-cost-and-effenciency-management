@@ -1,7 +1,6 @@
 import { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import {
-  ArrowLeft,
   Bell,
   BookOpen,
   Briefcase,
@@ -17,13 +16,13 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { useLanguage } from '../context/LanguageContext';
 import { useMediaQuery } from '../hooks/useMediaQuery';
+import { useMobileHeader } from '../components/mobile';
 import {
   useBusinessesQuery,
   useFamilyMembersQuery,
   useFinancialYearsQuery,
   useUsersQuery,
 } from '../hooks/useLedgerQueries';
-import { Button } from '../components/ui/Button';
 import EmptyState from '../components/ui/EmptyState';
 import { PageSkeleton } from '../components/ui/Skeleton';
 
@@ -70,6 +69,7 @@ export default function AdminPage() {
   const { isAdmin } = useAuth();
   const { t } = useLanguage();
   const isMobile = useMediaQuery('(max-width: 767px)');
+  const { setSubHeader } = useMobileHeader();
   const navigate = useNavigate();
   const location = useLocation();
   const { section: routeSection } = useParams<{ section?: string }>();
@@ -159,6 +159,20 @@ export default function AdminPage() {
       navigate(baseAdminPath, { replace: true });
     }
   }, [isAdmin, routeSection, baseAdminPath, navigate]);
+
+  const activeNavItem = navItems.find((item) => item.key === activeSection);
+  useEffect(() => {
+    if (isMobile && isAdmin && hasExplicitSection) {
+      setSubHeader({
+        title: activeNavItem?.label || t('navAdmin'),
+        subtitle: t('navAdmin'),
+        onBack: () => navigate(baseAdminPath),
+      });
+      return () => setSubHeader(null);
+    }
+    setSubHeader(null);
+    return undefined;
+  }, [isMobile, isAdmin, hasExplicitSection, activeNavItem?.label, t, navigate, baseAdminPath, setSubHeader]);
 
   // Enforce Admin Access UI guard cleanly
   if (!isAdmin) {
@@ -266,16 +280,6 @@ export default function AdminPage() {
 
     return (
       <div className="admin-console-wrap animate-fade-in">
-        <div>
-          <Button
-            variant="ghost"
-            size="sm"
-            leftIcon={<ArrowLeft size={16} />}
-            onClick={() => navigate(baseAdminPath)}
-          >
-            {t('navAdmin')}
-          </Button>
-        </div>
         <Suspense fallback={<PageSkeleton cards={2} rows={5} />}>
           {renderSection()}
         </Suspense>

@@ -11,7 +11,8 @@ import {
   resolvePeriodDateBounds,
   type PeriodSelection,
 } from '../../lib/dateFilters';
-import { exportToCSV, formatDisplayDate, formatRelativeTime } from '../../lib/format';
+import { exportToCSV, formatIstDateTime, formatRelativeTime } from '../../lib/format';
+import { useNowTick } from '../../hooks/useNowTick';
 import { useLanguage } from '../../context/LanguageContext';
 import { useIsMobile } from '../../hooks/useMediaQuery';
 import { Badge } from '../ui/Badge';
@@ -25,6 +26,7 @@ import { PageSkeleton } from '../ui/Skeleton';
 export default function AdminAuditLogSection() {
   const { t, language } = useLanguage();
   const isMobile = useIsMobile();
+  const nowMs = useNowTick();
 
   const usersQ = useUsersQuery();
   const fyQ = useFinancialYearsQuery();
@@ -73,14 +75,14 @@ export default function AdminAuditLogSection() {
         header: t('adminAuditWhen'),
         sortValue: (l) => l.created_at,
         render: (l) => (
-          <span className="type-caption">
-            {formatDisplayDate(l.created_at.split('T')[0], language)} ·{' '}
-            {formatRelativeTime(new Date(l.created_at).getTime(), language)}
+          <span className="type-caption" style={{ whiteSpace: 'nowrap' }}>
+            {formatIstDateTime(l.created_at, language)} ·{' '}
+            {formatRelativeTime(l.created_at, language, { nowMs })}
           </span>
         ),
       },
     ],
-    [t, language]
+    [t, language, nowMs]
   );
 
   if (logsQ.isLoading) return <PageSkeleton cards={1} rows={6} />;
@@ -138,7 +140,8 @@ export default function AdminAuditLogSection() {
                 </div>
                 <div style={{ fontSize: '0.86rem' }}>{l.entity_label || l.entity_type}</div>
                 <span className="type-caption">
-                  {formatRelativeTime(new Date(l.created_at).getTime(), language)}
+                  {formatIstDateTime(l.created_at, language)} ·{' '}
+                  {formatRelativeTime(l.created_at, language, { nowMs })}
                 </span>
               </div>
             ))}
@@ -156,7 +159,12 @@ export default function AdminAuditLogSection() {
             exportToCSV(
               'admin-audit-log.csv',
               [t('adminAuditActor'), t('adminAuditAction'), t('adminAuditTarget'), t('adminAuditWhen')],
-              logs.map((l) => [l.actor_username, l.action, l.entity_label || l.entity_type, l.created_at])
+              logs.map((l) => [
+                l.actor_username,
+                l.action,
+                l.entity_label || l.entity_type,
+                formatIstDateTime(l.created_at, language),
+              ])
             )
           }
           emptyState={<EmptyState icon={History} message={t('noResults')} />}
@@ -167,7 +175,7 @@ export default function AdminAuditLogSection() {
         open={Boolean(inspectLog)}
         onClose={() => setInspectLog(null)}
         title={inspectLog ? `${inspectLog.action} · ${inspectLog.entity_label || inspectLog.entity_type}` : ''}
-        subtitle={inspectLog ? `${inspectLog.actor_username} · ${inspectLog.created_at}` : ''}
+        subtitle={inspectLog ? `${inspectLog.actor_username} · ${formatIstDateTime(inspectLog.created_at, language)}` : ''}
         maxWidth={540}
       >
         {inspectLog && (

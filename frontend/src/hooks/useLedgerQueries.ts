@@ -17,6 +17,7 @@ import {
   type ConsolidatedAccountRecord,
 } from '../api';
 import { queryClient, queryKeys } from '../lib/queryClient';
+import { getIstTodayIso } from '../lib/dateInput';
 
 // ═══════════════════════════════════════════════════════════════
 // PREFETCH HELPERS (Hover / Focus / Post-login route warming)
@@ -312,7 +313,7 @@ export function useCreateExpenseMutation(memberId: number) {
         amount: payload.amount,
         category: payload.category || 'ઘરખર્ચ',
         description: payload.description || null,
-        date: payload.date || new Date().toISOString().split('T')[0],
+        date: payload.date || getIstTodayIso(),
         added_by: null,
         created_at: new Date().toISOString(),
       };

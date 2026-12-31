@@ -173,8 +173,7 @@ async def lifespan(app: FastAPI):
                     print("No users found. To create an initial admin, set FIRST_ADMIN_USER and FIRST_ADMIN_PASSWORD in .env")
 
             if not has_fys and db.query(models.FinancialYear.id).limit(1).first() is None:
-                import datetime as dt_mod
-                today = dt_mod.date.today()
+                today = schemas.ist_today()
                 cur_fy_start_year = today.year if today.month >= 4 else today.year - 1
                 for offset in range(4):
                     y = cur_fy_start_year - offset
@@ -1988,8 +1987,7 @@ def admin_overview(
     if cached is not None:
         return cached
 
-    import datetime as dt_mod
-    today = dt_mod.date.today()
+    today = schemas.ist_today()
     members = db.query(models.FamilyMember.id, models.FamilyMember.name, models.FamilyMember.allowed_user_ids).all()
     businesses = db.query(models.Business.id, models.Business.name, models.Business.manager_id, models.Business.is_archived).all()
     users = db.query(models.User.id, models.User.is_active).all()
@@ -2244,18 +2242,19 @@ def list_audit_logs(
         return cached
 
     import datetime as dt_mod
+    ist_offset = dt_mod.timedelta(hours=5, minutes=30)
     q = db.query(models.AuditLog)
     if actor_user_id:
         q = q.filter(models.AuditLog.actor_user_id == actor_user_id)
     if start_date:
         try:
-            sd = dt_mod.datetime.strptime(start_date, "%Y-%m-%d")
+            sd = dt_mod.datetime.strptime(start_date, "%Y-%m-%d") - ist_offset
             q = q.filter(models.AuditLog.created_at >= sd)
         except ValueError:
             pass
     if end_date:
         try:
-            ed = dt_mod.datetime.strptime(end_date, "%Y-%m-%d") + dt_mod.timedelta(days=1)
+            ed = dt_mod.datetime.strptime(end_date, "%Y-%m-%d") + dt_mod.timedelta(days=1) - ist_offset
             q = q.filter(models.AuditLog.created_at < ed)
         except ValueError:
             pass
@@ -2342,7 +2341,7 @@ def list_consolidated_batches(
             "tx_count": int(cnt),
             "date_min": str(dmin) if dmin else None,
             "date_max": str(dmax) if dmax else None,
-            "uploaded_at": str(uat) if uat else None,
+            "uploaded_at": schemas.serialize_utc_datetime(uat) if uat else None,
         }
         for batch, cnt, dmin, dmax, uat in rows
     ]

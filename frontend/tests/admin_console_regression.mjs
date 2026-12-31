@@ -128,9 +128,12 @@ async function setupAdminMocks(page, role = 'admin', canUploadCsv = false) {
       });
     }
     if (pathname.endsWith('/admin/audit-logs')) {
+      const nowNaiveUtc = new Date().toISOString().slice(0, 19);
+      const tenDaysAgoUtc = new Date(Date.now() - (10 * 24 * 60 + 5) * 60 * 1000).toISOString();
       return route.fulfill({
         json: [
-          { id: 1, actor_user_id: 1, actor_username: 'keyur', action: 'fy.locked', entity_type: 'financial_year', entity_id: 2, entity_label: 'FY 2025-26', before_data: { is_locked: false }, after_data: { is_locked: true }, created_at: '2026-12-21T08:00:00Z' },
+          { id: 2, actor_user_id: 1, actor_username: 'keyur', action: 'user.created', entity_type: 'user', entity_id: 3, entity_label: 'Hareshbhai', before_data: null, after_data: { username: 'haresh' }, created_at: nowNaiveUtc },
+          { id: 1, actor_user_id: 1, actor_username: 'keyur', action: 'fy.locked', entity_type: 'financial_year', entity_id: 2, entity_label: 'FY 2025-26', before_data: { is_locked: false }, after_data: { is_locked: true }, created_at: tenDaysAgoUtc },
         ],
       });
     }
@@ -318,6 +321,9 @@ async function run() {
 
     await page.goto(`${BASE_URL}/dashboard/admin/audit`, { waitUntil: 'networkidle' });
     await page.waitForSelector('text=fy.locked', { timeout: 5000 });
+    await page.waitForSelector('text=/Just now|હમણાં જ/i', { timeout: 4000 });
+    await page.waitForSelector('text=/10d ago|10 દિવસ પહેલાં/i', { timeout: 4000 });
+    assert.equal(await page.locator('text=/238h ago|238 કલાક પહેલાં/i').count(), 0, 'Audit relative time must show days, not 238h');
     await page.screenshot({ path: `${SNAP_DIR}/admin_after_audit_1280.png` });
 
     // Part 2: Non-Admin Access Guard + Master Cashbook Upload CSV Visibility by Admin Selection

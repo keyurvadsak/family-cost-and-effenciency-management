@@ -2,7 +2,8 @@ import { AlertTriangle, Briefcase, Calendar, Clock, Plus, Shield, UserPlus, User
 import { useAuth } from '../../context/AuthContext';
 import { useLanguage } from '../../context/LanguageContext';
 import { useAdminOverviewQuery } from '../../hooks/useLedgerQueries';
-import { formatRelativeTime } from '../../lib/format';
+import { formatIstDateTime, formatIstTime, formatRelativeTime } from '../../lib/format';
+import { useNowTick } from '../../hooks/useNowTick';
 import { Badge } from '../ui/Badge';
 import { Button } from '../ui/Button';
 import { KpiTile } from '../ui/KpiTile';
@@ -19,6 +20,7 @@ export default function AdminOverviewSection({
 }: AdminOverviewSectionProps) {
   const { user } = useAuth();
   const { t, language } = useLanguage();
+  const nowMs = useNowTick();
   const overviewQ = useAdminOverviewQuery();
   const data = overviewQ.data;
 
@@ -164,8 +166,13 @@ export default function AdminOverviewSection({
                       </div>
                     </div>
                   </div>
-                  <span className="type-caption" style={{ flexShrink: 0 }}>
-                    {formatRelativeTime(new Date(item.created_at).getTime(), language)}
+                  <span
+                    className="type-caption"
+                    title={formatIstDateTime(item.created_at, language)}
+                    style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                  >
+                    {formatIstTime(item.created_at)} ·{' '}
+                    {formatRelativeTime(item.created_at, language, { nowMs })}
                   </span>
                 </div>
               ))}

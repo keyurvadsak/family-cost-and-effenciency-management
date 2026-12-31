@@ -47,8 +47,8 @@ export default function LoginPage() {
       <div
         style={{
           position: 'fixed',
-          top: 16,
-          right: 16,
+          top: 'max(12px, env(safe-area-inset-top, 12px))',
+          right: 12,
           zIndex: 30,
           display: 'flex',
           alignItems: 'center',
@@ -149,7 +149,7 @@ export default function LoginPage() {
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
-          padding: '28px 20px',
+          padding: '64px 16px 24px',
         }}
       >
         <div
@@ -157,7 +157,7 @@ export default function LoginPage() {
           style={{
             width: '100%',
             maxWidth: 410,
-            padding: '32px 28px',
+            padding: '24px 20px',
             boxShadow: 'var(--shadow-md)',
           }}
         >

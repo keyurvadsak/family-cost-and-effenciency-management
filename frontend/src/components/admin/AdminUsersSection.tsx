@@ -17,7 +17,8 @@ import {
 import { adminApi, formatApiError, type User } from '../../api';
 import { useFamilyMembersQuery, useUsersQuery } from '../../hooks/useLedgerQueries';
 import { queryClient, queryKeys } from '../../lib/queryClient';
-import { formatRelativeTime } from '../../lib/format';
+import { formatIstDateTime, formatRelativeTime } from '../../lib/format';
+import { useNowTick } from '../../hooks/useNowTick';
 import { useAuth } from '../../context/AuthContext';
 import { useLanguage } from '../../context/LanguageContext';
 import { useToast } from '../../context/ToastContext';
@@ -61,6 +62,7 @@ function getPasswordStrength(pwd: string): { score: number; label: string; color
 export default function AdminUsersSection({ openAddTrigger = 0 }: AdminUsersSectionProps) {
   const { user: currentUser } = useAuth();
   const { t, language } = useLanguage();
+  const nowMs = useNowTick();
   const { showToast } = useToast();
   const isMobile = useIsMobile();
 
@@ -287,9 +289,12 @@ export default function AdminUsersSection({ openAddTrigger = 0 }: AdminUsersSect
         key: 'lastActive',
         header: t('adminLastActive'),
         render: (u) => (
-          <span className="type-caption">
+          <span
+            className="type-caption"
+            title={u.last_active_at ? formatIstDateTime(u.last_active_at, language) : undefined}
+          >
             {u.last_active_at
-              ? formatRelativeTime(new Date(u.last_active_at).getTime(), language)
+              ? formatRelativeTime(u.last_active_at, language, { nowMs })
               : '—'}
           </span>
         ),
@@ -338,7 +343,7 @@ export default function AdminUsersSection({ openAddTrigger = 0 }: AdminUsersSect
         ),
       },
     ],
-    [t, members, language, currentUser?.id]
+    [t, members, language, currentUser?.id, nowMs]
   );
 
   if (usersQ.isLoading) return <PageSkeleton cards={2} rows={5} />;
@@ -399,10 +404,15 @@ export default function AdminUsersSection({ openAddTrigger = 0 }: AdminUsersSect
                       ]}
                     />
                   </div>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
                     <Badge tone={u.role === 'admin' ? 'gold' : 'neutral'}>{u.role === 'admin' ? t('roleAdmin') : t('roleMember')}</Badge>
                     <Badge tone={u.is_active !== false ? 'income' : 'expense'}>{u.is_active !== false ? t('adminActiveStatus') : t('adminDisabledStatus')}</Badge>
                     {m && <Badge tone="asset">{m.name}</Badge>}
+                    {u.last_active_at && (
+                      <span className="type-caption" style={{ fontSize: '0.72rem' }}>
+                        {formatRelativeTime(u.last_active_at, language, { nowMs })}
+                      </span>
+                    )}
                   </div>
                 </div>
               );

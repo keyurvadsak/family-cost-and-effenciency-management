@@ -6,6 +6,7 @@ import {
 } from './money';
 
 export * from './money';
+export * from './timestamp';
 
 export function formatINR(
   amount: number | undefined | null,
@@ -25,15 +26,32 @@ export function formatDisplayDate(dateStr?: string | null, locale: 'gu' | 'en' =
   return formatLedgerDate(dateStr, locale);
 }
 
-export function formatRelativeTime(timestampMs: number | undefined, lang: 'gu' | 'en'): string {
-  if (!timestampMs) return '';
-  const diffSec = Math.max(0, Math.floor((Date.now() - timestampMs) / 1000));
-  if (diffSec < 15) return lang === 'gu' ? 'હમણાં જ અપડેટ' : 'Updated just now';
-  if (diffSec < 60) return lang === 'gu' ? `${diffSec} સે. પહેલાં` : `${diffSec}s ago`;
-  const mins = Math.floor(diffSec / 60);
-  if (mins < 60) return lang === 'gu' ? `${mins} મિનિટ પહેલાં` : `${mins}m ago`;
-  const hrs = Math.floor(mins / 60);
-  return lang === 'gu' ? `${hrs} કલાક પહેલાં` : `${hrs}h ago`;
+export function formatMonthHeader(ym: string, locale: 'gu' | 'en' = 'gu'): string {
+  const parts = ym.split('-');
+  if (parts.length < 2) return ym;
+  const year = Number(parts[0]);
+  const month = Number(parts[1]);
+  if (!year || !month) return ym;
+  const d = new Date(Date.UTC(year, month - 1, 15, 12, 0, 0));
+  return new Intl.DateTimeFormat(locale === 'gu' ? 'gu-IN' : 'en-IN', {
+    month: 'long',
+    year: 'numeric',
+    timeZone: 'Asia/Kolkata',
+  }).format(d);
+}
+
+/**
+ * Normalizes display typo ("DY 25-26" -> "FY 25-26") without mutating database records.
+ */
+export function formatFyLabel(label?: string | null): string {
+  if (!label) return '';
+  return label.trim().replace(/^dy\b/i, 'FY');
+}
+
+export function isSaveDataEnabled(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const conn = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection;
+  return Boolean(conn?.saveData);
 }
 
 export function exportToCSV(filename: string, headers: string[], rows: (string | number)[][]) {

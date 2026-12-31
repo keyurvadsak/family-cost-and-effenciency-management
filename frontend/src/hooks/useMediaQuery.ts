@@ -26,7 +26,7 @@ export function useMediaQuery(query: string): boolean {
   return matches;
 }
 
-/** Convenience: true when viewport is <= 768px (standard mobile & small tablet) */
+/** Convenience: true when viewport is < 768px (mobile phones, strictly matching CSS @media (max-width: 767px)) */
 export function useIsMobile(): boolean {
-  return useMediaQuery('(max-width: 768px)');
+  return useMediaQuery('(max-width: 767px)');
 }

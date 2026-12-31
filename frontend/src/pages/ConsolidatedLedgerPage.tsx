@@ -37,12 +37,22 @@ import {
 } from '../hooks/useLedgerQueries';
 import {
   formatDisplayDate,
+  formatFyLabel,
   formatINR,
   formatRelativeTime,
 } from '../lib/format';
+import { getDefaultCurrentFinancialYear, type PeriodSelection } from '../lib/dateFilters';
+import { getIstTodayIso } from '../lib/dateInput';
+import { useNowTick } from '../hooks/useNowTick';
 import { Button, IconButton } from '../components/ui/Button';
-import { Input } from '../components/ui/FormControls';
+import { DateRange, Input } from '../components/ui/FormControls';
 import { PeriodFilterControl, usePeriodFilterState } from '../components/ui/PeriodFilterControl';
+import {
+  AccountSheet,
+  FilterSheet,
+  KpiStrip,
+  MobileFilterChipRow,
+} from '../components/mobile';
 import { Badge } from '../components/ui/Badge';
 import { KpiTile } from '../components/ui/KpiTile';
 import { SegmentedTabs } from '../components/ui/SegmentedTabs';
@@ -115,6 +125,7 @@ export default function ConsolidatedLedgerPage() {
   const { showToast } = useToast();
   const { t, language } = useLanguage();
   const isMobile = useIsMobile();
+  const nowMs = useNowTick();
   const [searchParams, setSearchParams] = useSearchParams();
   const invalidateConsolidated = useInvalidateConsolidated();
   const canUploadCsv = isAdmin || Boolean(user?.can_upload_csv);
@@ -220,6 +231,10 @@ export default function ConsolidatedLedgerPage() {
 
   const uploadParam = searchParams.get('upload');
   const [showUploadDrawer, setShowUploadDrawer] = useState(false);
+  const [mobileFilterOpen, setMobileFilterOpen] = useState(false);
+  const [draftPeriod, setDraftPeriod] = useState<PeriodSelection>('all');
+  const [draftStart, setDraftStart] = useState('');
+  const [draftEnd, setDraftEnd] = useState('');
   const [showManageAccounts, setShowManageAccounts] = useState(false);
   const [showResetDialog, setShowResetDialog] = useState(false);
   const [resetLoading, setResetLoading] = useState(false);
@@ -322,10 +337,225 @@ export default function ConsolidatedLedgerPage() {
           </div>
         </div>
         <div style={{ fontSize: '8.5pt', color: '#4B5A63' }}>
-          {formatDisplayDate(new Date().toISOString().split('T')[0], language)}
+          {formatDisplayDate(getIstTodayIso(), language)}
         </div>
       </div>
 
+      {/* Compact Header & Toolbar (Mobile uses streamlined 1-line bar + chip filter) */}
+      {isMobile ? (
+        <div className="no-print" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <div style={{ minWidth: 0 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <h1 style={{ fontFamily: 'var(--font-heading)', fontSize: 'var(--mobile-font-title)', fontWeight: 700, lineHeight: 1.3 }}>
+                  {t('cashbookTitle')}
+                </h1>
+                <Badge tone="gold">
+                  {(summary?.total_count ?? 0).toLocaleString('en-IN')}
+                </Badge>
+              </div>
+              {updatedAt > 0 && (
+                <div className="type-caption" style={{ fontSize: '0.75rem' }}>
+                  {formatRelativeTime(updatedAt, language, { mode: 'updated', nowMs })}
+                </div>
+              )}
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+              {canUploadCsv && (
+                <Button variant="primary" size="sm" leftIcon={<Upload size={14} />} onClick={() => setShowUploadDrawer(true)}>
+                  {t('uploadCsv')}
+                </Button>
+              )}
+              <DropdownMenu
+                label={t('actions')}
+                items={[
+                  {
+                    label: t('refresh'),
+                    icon: <RefreshCw size={15} />,
+                    onClick: () => {
+                      void summaryQ.refetch();
+                      void treeQ.refetch();
+                      if (viewMode === 'balance_sheet') void bsQ.refetch();
+                      if (viewMode === 'income_statement') void incQ.refetch();
+                    },
+                  },
+                  {
+                    label: t('print'),
+                    icon: <Printer size={15} />,
+                    onClick: () => window.print(),
+                  },
+                  ...(isAdmin
+                    ? [
+                        {
+                          label: t('manageAccounts'),
+                          icon: <Settings size={15} />,
+                          onClick: () => setShowManageAccounts(true),
+                        },
+                        {
+                          label: t('clearAllData'),
+                          icon: <Trash2 size={15} />,
+                          danger: true,
+                          onClick: () => setShowResetDialog(true),
+                        },
+                      ]
+                    : []),
+                ]}
+              />
+            </div>
+          </div>
+
+          <MobileFilterChipRow
+            chips={[
+              {
+                id: 'period',
+                label: (() => {
+                  if (periodFilter === 'all') return t('periodAll');
+                  if (periodFilter === 'by_date' && filterStart && filterEnd) {
+                    return `${formatDisplayDate(filterStart, language)} - ${formatDisplayDate(filterEnd, language)}`;
+                  }
+                  if (periodFilter.startsWith('fy:')) {
+                    const fy = latestFourFys.find((f) => f.id === Number(periodFilter.slice(3)));
+                    if (fy) return formatFyLabel(fy.label);
+                  }
+                  return t('periodFilterTitle');
+                })(),
+                active: true,
+                hasDropdown: true,
+                onClick: () => {
+                  setDraftPeriod(periodFilter);
+                  setDraftStart(periodStartDate);
+                  setDraftEnd(periodEndDate);
+                  setMobileFilterOpen(true);
+                },
+              },
+            ]}
+          />
+
+          {summary && (
+            <KpiStrip
+              variant="strip"
+              items={[
+                {
+                  id: 'cash',
+                  label: t('cashOnHand'),
+                  value: summary.net_cash_balance,
+                  valueColor: summary.net_cash_balance >= 0 ? 'var(--income)' : 'var(--expense)',
+                },
+                {
+                  id: 'assets',
+                  label: t('totalAssets'),
+                  value: summary.total_asset ?? 0,
+                },
+                {
+                  id: 'liab',
+                  label: t('totalLiabilities'),
+                  value: summary.total_liability ?? 0,
+                },
+                {
+                  id: 'net',
+                  label: t('netWorth'),
+                  value: summary.asset_liability_diff ?? 0,
+                  showSign: true,
+                  valueColor: (summary.asset_liability_diff ?? 0) >= 0 ? 'var(--income)' : 'var(--expense)',
+                },
+              ]}
+            />
+          )}
+
+          <div className="mobile-tabs-scroller" role="tablist">
+            {(
+              [
+                { value: 'tree', label: t('tabAccountsTree') },
+                { value: 'balance_sheet', label: t('tabBalanceSheet') },
+                { value: 'income_statement', label: t('tabIncomeStatement') },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.value}
+                type="button"
+                role="tab"
+                aria-selected={viewMode === tab.value}
+                className={`mobile-tab-pill ${viewMode === tab.value ? 'active' : ''}`}
+                onClick={() => handleTabChange(tab.value)}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+
+          <FilterSheet
+            open={mobileFilterOpen}
+            onClose={() => setMobileFilterOpen(false)}
+            onReset={() => {
+              const defFy = getDefaultCurrentFinancialYear(latestFourFys) || latestFourFys[0];
+              setPeriodFilter(defFy ? (`fy:${defFy.id}` as PeriodSelection) : 'all');
+              setPeriodStartDate('');
+              setPeriodEndDate('');
+              setMobileFilterOpen(false);
+            }}
+            onApply={() => {
+              setPeriodFilter(draftPeriod);
+              setPeriodStartDate(draftStart);
+              setPeriodEndDate(draftEnd);
+              setMobileFilterOpen(false);
+            }}
+          >
+            <div>
+              <div className="mh-label" style={{ marginBottom: 8 }}>{t('periodFilterTitle')}</div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {latestFourFys.map((fy) => {
+                  const key = `fy:${fy.id}` as PeriodSelection;
+                  return (
+                    <button
+                      key={fy.id}
+                      type="button"
+                      className={`mh-menu-item mh-option-row ${draftPeriod === key ? 'active' : ''}`}
+                      onClick={() => setDraftPeriod(key)}
+                    >
+                      <span>{formatFyLabel(fy.label)}</span>
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  className={`mh-menu-item mh-option-row ${draftPeriod === 'all' ? 'active' : ''}`}
+                  onClick={() => setDraftPeriod('all')}
+                >
+                  <span>{t('periodAll')}</span>
+                </button>
+                <button
+                  type="button"
+                  className={`mh-menu-item mh-option-row ${draftPeriod === 'by_date' ? 'active' : ''}`}
+                  onClick={() => {
+                    if (!draftStart && !draftEnd) {
+                      const today = getIstTodayIso();
+                      setDraftStart(`${today.slice(0, 8)}01`);
+                      setDraftEnd(today);
+                    }
+                    setDraftPeriod('by_date');
+                  }}
+                >
+                  <span>{t('periodByDate')}</span>
+                </button>
+              </div>
+              {draftPeriod === 'by_date' && (
+                <div style={{ marginTop: 10 }}>
+                  <DateRange
+                    startDate={draftStart}
+                    endDate={draftEnd}
+                    onStartChange={setDraftStart}
+                    onEndChange={setDraftEnd}
+                    fromLabel={t('fyStartLabel')}
+                    toLabel={t('fyEndLabel')}
+                  />
+                </div>
+              )}
+            </div>
+          </FilterSheet>
+        </div>
+      ) : (
+      <>
       {/* Compact Header & Toolbar */}
       <div className="toolbar-row no-print">
         <div>
@@ -346,7 +576,7 @@ export default function ConsolidatedLedgerPage() {
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           {updatedAt > 0 && (
             <span className="type-caption hide-on-mobile">
-              {formatRelativeTime(updatedAt, language)}
+              {formatRelativeTime(updatedAt, language, { mode: 'updated', nowMs })}
             </span>
           )}
 
@@ -491,9 +721,60 @@ export default function ConsolidatedLedgerPage() {
           ]}
         />
       </div>
+      </>
+      )}
 
       {/* ═══════ VIEW 1: CHART OF ACCOUNTS TREE ═══════ */}
       {viewMode === 'tree' && (
+        isMobile ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <Input
+                  value={treeSearch}
+                  onChange={(e) => setTreeSearch(e.target.value)}
+                  placeholder={t('searchAccounts')}
+                  leftIcon={<Search size={15} />}
+                />
+              </div>
+              <Button variant="secondary" size="sm" onClick={handleExpandAll}>
+                <ChevronsDown size={15} />
+              </Button>
+              <Button variant="secondary" size="sm" onClick={handleCollapseAll}>
+                <ChevronsUp size={15} />
+              </Button>
+            </div>
+
+            {treeQ.isLoading ? (
+              <div className="mobile-list-surface" style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {Array.from({ length: 6 }).map((_, i) => (
+                  <Skeleton key={i} height={44} />
+                ))}
+              </div>
+            ) : visibleTree.length === 0 ? (
+              <div className="mh-card"><EmptyState icon={BookOpen} message={t('noResults')} /></div>
+            ) : (
+              <AccountSheet
+                nodes={visibleTree}
+                expandedFullNames={
+                  new Set(
+                    treeSearch.trim()
+                      ? visibleTree.flatMap(function collect(n): string[] {
+                          return [n.full_name, ...(n.children?.flatMap(collect) || [])];
+                        })
+                      : Object.keys(expandedNodes).filter((k) => expandedNodes[k])
+                  )
+                }
+                onToggleExpand={(fn) =>
+                  setExpandedNodes((prev) => ({ ...prev, [fn]: !prev[fn] }))
+                }
+                onSelectAccount={(node) =>
+                  handleOpenAccount(node.full_name, node.gujarati_name, node.balance, node.type)
+                }
+              />
+            )}
+          </div>
+        ) : (
         <div className="mh-card" style={{ overflow: 'hidden' }}>
           <div
             className="no-print"
@@ -601,6 +882,7 @@ export default function ConsolidatedLedgerPage() {
             </div>
           )}
         </div>
+        )
       )}
 
       {/* ═══════ VIEW 2: BALANCE SHEET ═══════ */}
