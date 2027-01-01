@@ -166,9 +166,6 @@ export default function LoginPage() {
               <BrandLogo size={38} withWordmark />
             </div>
             <h2 className="type-h1">{t('loginTitle')}</h2>
-            <p className="type-caption" style={{ fontSize: '0.88rem' }}>
-              {t('loginSubtitle')}
-            </p>
           </div>
 
           {error && (

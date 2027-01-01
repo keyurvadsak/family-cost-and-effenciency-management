@@ -43,7 +43,6 @@ export const dictionary = {
 
     // Login
     loginTitle: 'ખાતાવહીમાં પ્રવેશ કરો',
-    loginSubtitle: 'તમારા પરિવાર અને વ્યવસાયના હિસાબ જોવા સાઇન ઇન કરો.',
     username: 'વપરાશકર્તાનું નામ',
     usernamePlaceholder: 'તમારું યુઝરનેમ લખો',
     password: 'પાસવર્ડ',
@@ -407,7 +406,6 @@ export const dictionary = {
     actions: 'Actions',
 
     loginTitle: 'Sign in to Khatavahi',
-    loginSubtitle: 'Access your family office and business ledgers.',
     username: 'Username',
     usernamePlaceholder: 'Enter username',
     password: 'Password',
