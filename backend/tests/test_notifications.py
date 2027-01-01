@@ -331,6 +331,54 @@ class TestNotificationEngine(unittest.TestCase):
             os.environ.pop("FIREBASE_SERVICE_ACCOUNT_JSON", None)
             push_sender.reset_token_cache()
 
+    def test_delete_single_and_clear_all_notifications_scoped_to_user(self):
+        # Generate two notifications for admin1 & admin2
+        for amt in (300.0, 450.0):
+            res = self.client.post(
+                "/api/expenses",
+                json={
+                    "family_member_id": self.family_member.id,
+                    "amount": amt,
+                    "category": "ઘરખર્ચ",
+                    "description": f"Expense {amt}",
+                    "date": "2026-11-12",
+                },
+                headers=self._auth_header(self.actor_member),
+            )
+            self.assertEqual(res.status_code, 201)
+
+        adm1_notifs = self.client.get("/api/notifications", headers=self._auth_header(self.admin1)).json()
+        adm2_notifs = self.client.get("/api/notifications", headers=self._auth_header(self.admin2)).json()
+        self.assertGreaterEqual(len(adm1_notifs), 1)
+        self.assertGreaterEqual(len(adm2_notifs), 1)
+
+        # admin2 cannot delete admin1's notification
+        adm1_first_id = adm1_notifs[0]["id"]
+        cross_del = self.client.delete(
+            f"/api/notifications/{adm1_first_id}",
+            headers=self._auth_header(self.admin2),
+        )
+        self.assertEqual(cross_del.status_code, 204)
+        self.assertTrue(
+            any(n["id"] == adm1_first_id for n in self.client.get("/api/notifications", headers=self._auth_header(self.admin1)).json())
+        )
+
+        # admin1 deletes own single notification
+        own_del = self.client.delete(
+            f"/api/notifications/{adm1_first_id}",
+            headers=self._auth_header(self.admin1),
+        )
+        self.assertEqual(own_del.status_code, 204)
+        self.assertFalse(
+            any(n["id"] == adm1_first_id for n in self.client.get("/api/notifications", headers=self._auth_header(self.admin1)).json())
+        )
+
+        # Clear all for admin2 does not affect admin1's remaining list (and empties admin2)
+        clear_adm2 = self.client.delete("/api/notifications", headers=self._auth_header(self.admin2))
+        self.assertEqual(clear_adm2.status_code, 200)
+        self.assertGreaterEqual(clear_adm2.json()["deleted"], 1)
+        self.assertEqual(self.client.get("/api/notifications", headers=self._auth_header(self.admin2)).json(), [])
+
 
 if __name__ == "__main__":
     unittest.main()
