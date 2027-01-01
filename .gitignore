@@ -12,3 +12,6 @@ __pycache__/
 scripts/*.log
 dist/
 node_modules/
+android/
+.vscode/
+docs/

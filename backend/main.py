@@ -1,4 +1,5 @@
-from fastapi import FastAPI, Depends, HTTPException, status, File, UploadFile
+from datetime import datetime as _dt, timedelta as _td
+from fastapi import FastAPI, Depends, HTTPException, status, File, UploadFile, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.security import OAuth2PasswordRequestForm
@@ -22,7 +23,7 @@ async def lifespan(app: FastAPI):
         "users", "family_members", "notifications", "family_expenses",
         "businesses", "business_records", "business_investments",
         "consolidated_transactions", "consolidated_splits", "consolidated_accounts",
-        "financial_years", "audit_logs",
+        "financial_years", "audit_logs", "device_tokens", "notification_preferences",
     }
     index_ddl = [
         "CREATE INDEX IF NOT EXISTS ix_family_expense_member_id ON family_expenses (family_member_id)",
@@ -59,7 +60,8 @@ async def lifespan(app: FastAPI):
                             (table_name='family_members' AND column_name IN ('cashbook_accounts','mention_keywords','avatar_color','is_active','expense_notify_user_ids')) OR
                             (table_name='users' AND column_name IN ('display_name','is_active','can_upload_csv','last_active_at')) OR
                             (table_name='businesses' AND column_name='is_archived') OR
-                            (table_name='financial_years' AND column_name IN ('is_locked','is_default'))
+                            (table_name='financial_years' AND column_name IN ('is_locked','is_default')) OR
+                            (table_name='notifications' AND column_name IN ('params','read_at'))
                         )) AS col_cnt,
                         (SELECT COUNT(*) FROM pg_indexes WHERE schemaname='public' AND indexname = ANY(:idxs)) AS idx_cnt,
                         (SELECT EXISTS(SELECT 1 FROM users)) AS has_u,
@@ -75,7 +77,7 @@ async def lifespan(app: FastAPI):
                         "ix_consolidated_tx_created_at", "ix_users_role_active", "ix_businesses_mgr_archived",
                     ],
                 }).first()
-                if check_row and check_row[0] >= len(required_tables) and check_row[1] >= 12 and check_row[2] >= 18:
+                if check_row and check_row[0] >= len(required_tables) and check_row[1] >= 14 and check_row[2] >= 18:
                     needs_ddl = False
                     has_users = bool(check_row[3])
                     has_fys = bool(check_row[4])
@@ -126,6 +128,11 @@ async def lifespan(app: FastAPI):
                         conn.execute(text("ALTER TABLE financial_years ADD COLUMN is_locked BOOLEAN NOT NULL DEFAULT 0"))
                     if "is_default" not in fy_cols:
                         conn.execute(text("ALTER TABLE financial_years ADD COLUMN is_default BOOLEAN NOT NULL DEFAULT 0"))
+                    n_cols = {r[1] for r in conn.execute(text("PRAGMA table_info(notifications)")).fetchall()}
+                    if "params" not in n_cols:
+                        conn.execute(text("ALTER TABLE notifications ADD COLUMN params TEXT NOT NULL DEFAULT '{}'"))
+                    if "read_at" not in n_cols:
+                        conn.execute(text("ALTER TABLE notifications ADD COLUMN read_at DATETIME"))
                 except Exception as col_err:
                     print(f"Column migration note: {col_err}")
             else:
@@ -144,6 +151,8 @@ async def lifespan(app: FastAPI):
                         "ALTER TABLE businesses ADD COLUMN IF NOT EXISTS is_archived BOOLEAN NOT NULL DEFAULT FALSE",
                         "ALTER TABLE financial_years ADD COLUMN IF NOT EXISTS is_locked BOOLEAN NOT NULL DEFAULT FALSE",
                         "ALTER TABLE financial_years ADD COLUMN IF NOT EXISTS is_default BOOLEAN NOT NULL DEFAULT FALSE",
+                        "ALTER TABLE notifications ADD COLUMN IF NOT EXISTS params JSONB NOT NULL DEFAULT '{}'::jsonb",
+                        "ALTER TABLE notifications ADD COLUMN IF NOT EXISTS read_at TIMESTAMP",
                     ]
                 )
                 try:
@@ -219,6 +228,25 @@ def root():
 def health_check(db: Session = Depends(get_db)):
     db.execute(text("SELECT 1"))
     return {"status": "ok"}
+
+
+@app.get("/api/health")
+def fast_health_check():
+    """Zero-DB readiness probe for Render wake-up and mobile cold-start checks."""
+    return {"status": "ok", "service": "vadsak-parivar-api"}
+
+
+@app.get("/api/capabilities", response_model=schemas.CapabilitiesResponse)
+def get_capabilities():
+    return schemas.CapabilitiesResponse(
+        push_devices=True,
+        notification_preferences=True,
+        burst_grouping=True,
+        unread_count=True,
+        reminder_schedules=False,
+        auto_rules=True,
+        csv_upload_permissions=True,
+    )
 
 # ----------------- AUTH ENDPOINTS -----------------
 @app.post("/api/auth/register", response_model=schemas.UserResponse, status_code=status.HTTP_201_CREATED)
@@ -330,6 +358,37 @@ def _write_audit(
 
 
 # ----------------- FAMILY MEMBER ENDPOINTS -----------------
+def _user_display_label(user: models.User) -> str:
+    dn = (getattr(user, "display_name", None) or "").strip()
+    return dn or user.username
+
+
+def _resolve_family_event_recipients(
+    db: Session,
+    member: models.FamilyMember,
+    actor_user_id: Optional[int],
+) -> List[int]:
+    """Admins UNION member.expense_notify_user_ids MINUS actor (with sole-actor fallback)."""
+    admins = db.query(models.User).filter(models.User.role == "admin", models.User.is_active == True).all()  # noqa: E712
+    recipients: List[int] = [adm.id for adm in admins]
+    for extra_uid in (getattr(member, "expense_notify_user_ids", None) or []):
+        uid = int(extra_uid)
+        if uid not in recipients:
+            recipients.append(uid)
+    if actor_user_id is not None:
+        filtered = [uid for uid in recipients if uid != actor_user_id]
+        if filtered:
+            return filtered
+        # Single-admin / sole-recipient fallback: avoid silently dropping all alerts when the actor is the only recipient
+        if actor_user_id in recipients:
+            return [actor_user_id]
+    return recipients
+
+
+def _format_inr_compact_text(amount: float) -> str:
+    return f"₹{int(round(amount)):,}" if float(amount).is_integer() else f"₹{amount:,.2f}"
+
+
 def _push_notification(
     db: Session,
     user_id: int,
@@ -339,19 +398,62 @@ def _push_notification(
     actor_user_id: Optional[int] = None,
     family_member_id: Optional[int] = None,
     action_url: Optional[str] = None,
+    params: Optional[dict] = None,
+    burst_window_seconds: int = 0,
 ):
-    db.add(
-        models.Notification(
-            user_id=user_id,
-            actor_user_id=actor_user_id,
-            family_member_id=family_member_id,
-            title=title,
-            message=message,
-            kind=kind,
-            action_url=action_url,
-            is_read=False,
+    now_utc = _dt.utcnow()
+    payload_params = dict(params or {})
+    merged = False
+    if burst_window_seconds > 0 and actor_user_id is not None and family_member_id is not None:
+        cutoff = now_utc - _td(seconds=burst_window_seconds)
+        existing = (
+            db.query(models.Notification)
+            .filter(
+                models.Notification.user_id == user_id,
+                models.Notification.actor_user_id == actor_user_id,
+                models.Notification.family_member_id == family_member_id,
+                models.Notification.kind == kind,
+                models.Notification.is_read == False,  # noqa: E712
+                models.Notification.created_at >= cutoff,
+            )
+            .order_by(models.Notification.id.desc())
+            .first()
         )
-    )
+        if existing is not None:
+            prev_params = dict(existing.params or {})
+            prev_count = int(prev_params.get("count", 1) or 1)
+            new_count = prev_count + int(payload_params.get("count", 1) or 1)
+            prev_amt = float(prev_params.get("amount", 0.0) or 0.0)
+            new_amt = prev_amt + float(payload_params.get("amount", 0.0) or 0.0)
+            actor_name = payload_params.get("actor_name") or prev_params.get("actor_name") or ""
+            member_name = payload_params.get("member_name") or prev_params.get("member_name") or ""
+            merged_params = {
+                **prev_params,
+                **payload_params,
+                "count": new_count,
+                "amount": round(new_amt, 2),
+            }
+            existing.params = merged_params
+            existing.title = f"{member_name} · {new_count} નવા ખર્ચ" if member_name else title
+            existing.message = f"{actor_name} એ {_format_inr_compact_text(new_amt)} ના {new_count} ખર્ચ ઉમેર્યા"
+            existing.created_at = now_utc
+            merged = True
+
+    if not merged:
+        db.add(
+            models.Notification(
+                user_id=user_id,
+                actor_user_id=actor_user_id,
+                family_member_id=family_member_id,
+                title=title,
+                message=message,
+                kind=kind,
+                action_url=action_url,
+                params=payload_params,
+                is_read=False,
+                created_at=now_utc,
+            )
+        )
     from cache_utils import entity_cache
     entity_cache.invalidate(f"notif:{user_id}")
     entity_cache.invalidate("admin_notifications")
@@ -453,6 +555,10 @@ def update_family_member_profile(
         member.allowed_user_ids = [int(uid) for uid in dict.fromkeys(payload.allowed_user_ids)]
     if payload.expense_notify_user_ids is not None:
         member.expense_notify_user_ids = [int(uid) for uid in dict.fromkeys(payload.expense_notify_user_ids)]
+    if payload.mention_keywords is not None:
+        member.mention_keywords = [k.strip() for k in dict.fromkeys(payload.mention_keywords) if k and k.strip()]
+    if payload.cashbook_accounts is not None:
+        member.cashbook_accounts = [a.strip() for a in dict.fromkeys(payload.cashbook_accounts) if a and a.strip()] or ["ALL_EXPENSES"]
 
     after = {
         "name": member.name,
@@ -460,6 +566,7 @@ def update_family_member_profile(
         "is_active": member.is_active,
         "allowed_user_ids": list(member.allowed_user_ids or []),
         "expense_notify_user_ids": list(member.expense_notify_user_ids or []),
+        "mention_keywords": list(member.mention_keywords or []),
     }
     _write_audit(
         db,
@@ -475,6 +582,8 @@ def update_family_member_profile(
     db.refresh(member)
     from cache_utils import entity_cache
     entity_cache.invalidate("family_members")
+    entity_cache.invalidate(f"expenses_feed:{id}")
+    entity_cache.invalidate("expenses_feed:bhega")
     entity_cache.invalidate("admin_overview")
     return member
 
@@ -592,6 +701,7 @@ def notify_family_member_users(
     msg = (payload.message or "").strip() or (
         f"એડમિને તમને {member.name}{kw_note} ના ખાતામાં તમારો ખર્ચ ઉમેરવા જણાવ્યું છે."
     )
+    actor_label = _user_display_label(admin_user)
     for uid in targets:
         _push_notification(
             db,
@@ -602,6 +712,13 @@ def notify_family_member_users(
             message=msg,
             kind="add_expense_reminder",
             action_url=f"/dashboard/expenses?member={member.id}&add=1",
+            params={
+                "type": "add_expense_reminder",
+                "actor_name": actor_label,
+                "member_name": member.name,
+                "member_id": member.id,
+                "custom_message": (payload.message or "").strip(),
+            },
         )
     db.commit()
     return {"notified_count": len(targets)}
@@ -738,26 +855,31 @@ def create_expense(
     db.refresh(new_expense)
 
     # Notify all active Admins + Admin-selected users (excluding submitter to avoid self-echo)
-    admins = db.query(models.User).filter(models.User.role == "admin", models.User.is_active == True).all()  # noqa: E712
-    notify_ids = [adm.id for adm in admins]
-    for extra_uid in (getattr(member, "expense_notify_user_ids", None) or []):
-        if int(extra_uid) not in notify_ids:
-            notify_ids.append(int(extra_uid))
-
-    amt_str = f"₹{int(round(new_expense.amount)):,}" if float(new_expense.amount).is_integer() else f"₹{new_expense.amount:,.2f}"
+    notify_ids = _resolve_family_event_recipients(db, member, current_user.id)
+    actor_label = _user_display_label(current_user)
+    amt_str = _format_inr_compact_text(new_expense.amount)
     desc_note = f" — {new_expense.description}" if new_expense.description else ""
     for target_uid in notify_ids:
-        if target_uid == current_user.id:
-            continue
         _push_notification(
             db,
             user_id=target_uid,
             actor_user_id=current_user.id,
             family_member_id=member.id,
             title=f"{member.name} · નવો ખર્ચ નોંધાયો",
-            message=f"{current_user.username} એ {amt_str} નો ખર્ચ ઉમેર્યો{desc_note}",
+            message=f"{actor_label} એ {amt_str} નો ખર્ચ ઉમેર્યો{desc_note}",
             kind="expense_added",
             action_url=f"/dashboard/expenses?member={member.id}",
+            params={
+                "type": "expense_added",
+                "actor_name": actor_label,
+                "member_name": member.name,
+                "member_id": member.id,
+                "amount": float(new_expense.amount),
+                "count": 1,
+                "description": new_expense.description or "",
+                "expense_id": new_expense.id,
+            },
+            burst_window_seconds=120,
         )
     db.commit()
 
@@ -781,7 +903,33 @@ def delete_expense(
         raise HTTPException(status_code=403, detail="You do not have permission to delete this expense log.")
     
     member_id_val = expense.family_member_id
+    deleted_amount = float(expense.amount)
+    deleted_desc = expense.description or ""
+    member = db.query(models.FamilyMember).filter(models.FamilyMember.id == member_id_val).first()
     db.delete(expense)
+    if member is not None:
+        notify_ids = _resolve_family_event_recipients(db, member, current_user.id)
+        actor_label = _user_display_label(current_user)
+        amt_str = _format_inr_compact_text(deleted_amount)
+        for target_uid in notify_ids:
+            _push_notification(
+                db,
+                user_id=target_uid,
+                actor_user_id=current_user.id,
+                family_member_id=member.id,
+                title=f"{member.name} · ખર્ચ દૂર કર્યો",
+                message=f"{actor_label} એ {amt_str} નો ખર્ચ કાઢ્યો",
+                kind="expense_deleted",
+                action_url=f"/dashboard/expenses?member={member.id}",
+                params={
+                    "type": "expense_deleted",
+                    "actor_name": actor_label,
+                    "member_name": member.name,
+                    "member_id": member.id,
+                    "amount": deleted_amount,
+                    "description": deleted_desc,
+                },
+            )
     db.commit()
     from cache_utils import entity_cache
     entity_cache.invalidate(f"expenses:{member_id_val}")
@@ -792,24 +940,64 @@ def delete_expense(
 # ----------------- NOTIFICATION ENDPOINTS -----------------
 @app.get("/api/notifications", response_model=List[schemas.NotificationResponse])
 def list_notifications(
+    since: Optional[str] = None,
+    limit: int = 50,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(auth.get_current_user),
 ):
+    safe_limit = max(1, min(limit, 200))
     from cache_utils import entity_cache
     cache_key = f"notif:{current_user.id}"
-    cached = entity_cache.get(cache_key)
-    if cached is not None:
-        return cached
+    if since is None and safe_limit == 50:
+        cached = entity_cache.get(cache_key)
+        if cached is not None:
+            return cached
+    q = db.query(models.Notification).filter(models.Notification.user_id == current_user.id)
+    if since:
+        s_val = since.strip()
+        if s_val.isdigit():
+            q = q.filter(models.Notification.id > int(s_val))
+        else:
+            try:
+                parsed = _dt.fromisoformat(s_val.replace("Z", "+00:00"))
+                if parsed.tzinfo is not None:
+                    import datetime as _datetime_mod
+                    parsed = parsed.astimezone(_datetime_mod.timezone.utc).replace(tzinfo=None)
+                q = q.filter(models.Notification.created_at > parsed)
+            except ValueError:
+                pass
     rows = (
-        db.query(models.Notification)
-        .filter(models.Notification.user_id == current_user.id)
-        .order_by(models.Notification.is_read.asc(), models.Notification.created_at.desc())
-        .limit(50)
+        q.order_by(models.Notification.is_read.asc(), models.Notification.created_at.desc(), models.Notification.id.desc())
+        .limit(safe_limit)
         .all()
     )
     res = [schemas.NotificationResponse.model_validate(r).model_dump() for r in rows]
-    entity_cache.set(cache_key, res, ttl=60.0)
+    if since is None and safe_limit == 50:
+        entity_cache.set(cache_key, res, ttl=60.0)
     return res
+
+
+@app.get("/api/notifications/unread-count", response_model=schemas.NotificationUnreadCountResponse)
+def get_notification_unread_count(
+    response: Response,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user),
+):
+    unread_cnt, latest_id = (
+        db.query(
+            func.count(models.Notification.id),
+            func.max(models.Notification.id),
+        )
+        .filter(
+            models.Notification.user_id == current_user.id,
+            models.Notification.is_read == False,  # noqa: E712
+        )
+        .first()
+    )
+    cnt = int(unread_cnt or 0)
+    lid = int(latest_id) if latest_id is not None else None
+    response.headers["ETag"] = f'W/"u{current_user.id}-{cnt}-{lid or 0}"'
+    return schemas.NotificationUnreadCountResponse(unread_count=cnt, latest_id=lid)
 
 
 @app.post("/api/notifications/{id}/read", status_code=status.HTTP_204_NO_CONTENT)
@@ -825,6 +1013,7 @@ def mark_notification_read(
     )
     if notif:
         notif.is_read = True
+        notif.read_at = _dt.utcnow()
         db.commit()
         from cache_utils import entity_cache
         entity_cache.invalidate(f"notif:{current_user.id}")
@@ -840,12 +1029,92 @@ def mark_all_notifications_read(
     db.query(models.Notification).filter(
         models.Notification.user_id == current_user.id,
         models.Notification.is_read == False,  # noqa: E712
-    ).update({"is_read": True})
+    ).update({"is_read": True, "read_at": _dt.utcnow()})
     db.commit()
     from cache_utils import entity_cache
     entity_cache.invalidate(f"notif:{current_user.id}")
     entity_cache.invalidate("admin_notifications")
     return None
+
+
+@app.post("/api/devices", response_model=schemas.DeviceTokenResponse)
+def register_device_token(
+    payload: schemas.DeviceTokenRegister,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user),
+):
+    clean_token = payload.token.strip()
+    if not clean_token:
+        raise HTTPException(status_code=400, detail="Device token cannot be empty.")
+    now_utc = _dt.utcnow()
+    row = db.query(models.DeviceToken).filter(models.DeviceToken.token == clean_token).first()
+    if row is None:
+        row = models.DeviceToken(
+            user_id=current_user.id,
+            token=clean_token,
+            platform=payload.platform or "android",
+            app_version=payload.app_version,
+            last_seen_at=now_utc,
+            created_at=now_utc,
+        )
+        db.add(row)
+    else:
+        row.user_id = current_user.id
+        row.platform = payload.platform or row.platform
+        row.app_version = payload.app_version or row.app_version
+        row.last_seen_at = now_utc
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+@app.delete("/api/devices/{token}", status_code=status.HTTP_204_NO_CONTENT)
+def unregister_device_token(
+    token: str,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user),
+):
+    row = (
+        db.query(models.DeviceToken)
+        .filter(models.DeviceToken.token == token, models.DeviceToken.user_id == current_user.id)
+        .first()
+    )
+    if row is not None:
+        db.delete(row)
+        db.commit()
+    return None
+
+
+@app.get("/api/notification-preferences", response_model=schemas.NotificationPreferenceResponse)
+def get_notification_preferences(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user),
+):
+    pref = db.query(models.NotificationPreference).filter(models.NotificationPreference.user_id == current_user.id).first()
+    if pref is None:
+        return schemas.NotificationPreferenceResponse()
+    return pref
+
+
+@app.put("/api/notification-preferences", response_model=schemas.NotificationPreferenceResponse)
+def update_notification_preferences(
+    payload: schemas.NotificationPreferencePayload,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user),
+):
+    pref = db.query(models.NotificationPreference).filter(models.NotificationPreference.user_id == current_user.id).first()
+    if pref is None:
+        pref = models.NotificationPreference(user_id=current_user.id)
+        db.add(pref)
+    pref.expenses_enabled = payload.expenses_enabled
+    pref.reminders_enabled = payload.reminders_enabled
+    pref.admin_enabled = payload.admin_enabled
+    pref.quiet_start_hour = payload.quiet_start_hour
+    pref.quiet_end_hour = payload.quiet_end_hour
+    pref.updated_at = _dt.utcnow()
+    db.commit()
+    db.refresh(pref)
+    return pref
 
 
 # ----------------- BUSINESS ENDPOINTS -----------------
@@ -1252,6 +1521,29 @@ async def upload_consolidated_csv(
         user_id=current_user.id,
         filename=file.filename
     )
+    new_cnt = int(result.get("new_transactions_added", 0) or 0)
+    if new_cnt > 0:
+        admins = db.query(models.User).filter(models.User.role == "admin", models.User.is_active == True).all()  # noqa: E712
+        actor_label = _user_display_label(current_user)
+        fname = file.filename or "consolidated.csv"
+        for adm in admins:
+            if adm.id == current_user.id:
+                continue
+            _push_notification(
+                db,
+                user_id=adm.id,
+                actor_user_id=current_user.id,
+                title=f"કેશબુક CSV અપલોડ પૂર્ણ ({new_cnt})",
+                message=f"{actor_label} એ {fname} માંથી {new_cnt} નવી એન્ટ્રી ઉમેરી.",
+                kind="csv_upload_finished",
+                action_url="/dashboard/consolidated",
+                params={
+                    "type": "csv_upload_finished",
+                    "actor_name": actor_label,
+                    "filename": fname,
+                    "count": new_cnt,
+                },
+            )
     _write_audit(
         db,
         current_user,
@@ -1259,7 +1551,7 @@ async def upload_consolidated_csv(
         entity_type="cashbook",
         entity_label=file.filename or "consolidated.csv",
         after_data={
-            "new_transactions_added": result.get("new_transactions_added", 0),
+            "new_transactions_added": new_cnt,
             "date_min": result.get("date_min"),
             "date_max": result.get("date_max"),
         },
