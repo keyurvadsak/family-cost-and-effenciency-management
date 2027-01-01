@@ -1052,6 +1052,42 @@ def mark_all_notifications_read(
     return None
 
 
+@app.delete("/api/notifications/{id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_notification(
+    id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user),
+):
+    deleted = (
+        db.query(models.Notification)
+        .filter(models.Notification.id == id, models.Notification.user_id == current_user.id)
+        .delete(synchronize_session=False)
+    )
+    if deleted:
+        db.commit()
+        from cache_utils import entity_cache
+        entity_cache.invalidate(f"notif:{current_user.id}")
+        entity_cache.invalidate("admin_notifications")
+    return None
+
+
+@app.delete("/api/notifications")
+def clear_all_notifications(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user),
+):
+    deleted = (
+        db.query(models.Notification)
+        .filter(models.Notification.user_id == current_user.id)
+        .delete(synchronize_session=False)
+    )
+    db.commit()
+    from cache_utils import entity_cache
+    entity_cache.invalidate(f"notif:{current_user.id}")
+    entity_cache.invalidate("admin_notifications")
+    return {"deleted": int(deleted or 0)}
+
+
 @app.post("/api/devices", response_model=schemas.DeviceTokenResponse)
 def register_device_token(
     payload: schemas.DeviceTokenRegister,
