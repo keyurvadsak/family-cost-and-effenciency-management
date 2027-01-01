@@ -1,0 +1,292 @@
+import os
+import sys
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+
+os.environ["DATABASE_URL"] = "sqlite:///:memory:"
+os.environ["JWT_SECRET"] = "unit-test-secret"
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+from database import Base, get_db
+from cache_utils import entity_cache, user_cache
+import models
+import consolidated_service
+import main
+import auth
+
+
+class TestNotificationEngine(unittest.TestCase):
+    def setUp(self):
+        self.engine = create_engine(
+            "sqlite:///:memory:",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        Base.metadata.create_all(bind=self.engine)
+        SessionLocal = sessionmaker(bind=self.engine)
+        self.db = SessionLocal()
+        entity_cache.invalidate()
+        user_cache.invalidate()
+        consolidated_service.invalidate_consolidated_cache()
+
+        def override_get_db():
+            try:
+                yield self.db
+            finally:
+                pass
+
+        main.app.dependency_overrides[get_db] = override_get_db
+        self.client = TestClient(main.app)
+
+        self.admin1 = models.User(
+            username="admin_keyur",
+            display_name="Keyur",
+            hashed_password=auth.get_password_hash("secret123"),
+            role="admin",
+            is_active=True,
+        )
+        self.admin2 = models.User(
+            username="admin_ravi",
+            display_name="Ravi",
+            hashed_password=auth.get_password_hash("secret123"),
+            role="admin",
+            is_active=True,
+        )
+        self.actor_member = models.User(
+            username="jayesh_user",
+            display_name="Jayeshbhai",
+            hashed_password=auth.get_password_hash("secret123"),
+            role="member",
+            is_active=True,
+        )
+        self.extra_watcher = models.User(
+            username="haresh_user",
+            display_name="Hareshbhai",
+            hashed_password=auth.get_password_hash("secret123"),
+            role="member",
+            is_active=True,
+        )
+        self.unlinked_member = models.User(
+            username="akash_user",
+            display_name="Akash",
+            hashed_password=auth.get_password_hash("secret123"),
+            role="member",
+            is_active=True,
+        )
+        self.db.add_all([self.admin1, self.admin2, self.actor_member, self.extra_watcher, self.unlinked_member])
+        self.db.commit()
+        for u in (self.admin1, self.admin2, self.actor_member, self.extra_watcher, self.unlinked_member):
+            self.db.refresh(u)
+
+        # Notice: extra_watcher AND admin1 are in expense_notify_user_ids (tests deduplication + union + minus actor)
+        self.family_member = models.FamilyMember(
+            name="Jayeshbhai",
+            is_active=True,
+            allowed_user_ids=[self.actor_member.id, self.admin1.id],
+            expense_notify_user_ids=[self.admin1.id, self.extra_watcher.id, self.actor_member.id],
+            cashbook_accounts=["EXPENSES:MONTHLY"],
+            mention_keywords=["J.T"],
+        )
+        self.db.add(self.family_member)
+        self.db.commit()
+        self.db.refresh(self.family_member)
+
+    def tearDown(self):
+        main.app.dependency_overrides.clear()
+        self.db.close()
+
+    def _auth_header(self, user: models.User):
+        token = auth.create_access_token({"sub": user.username, "role": user.role})
+        return {"Authorization": f"Bearer {token}"}
+
+    def test_health_and_capabilities_endpoints(self):
+        h = self.client.get("/api/health")
+        self.assertEqual(h.status_code, 200)
+        self.assertEqual(h.json()["status"], "ok")
+
+        c = self.client.get("/api/capabilities")
+        self.assertEqual(c.status_code, 200)
+        caps = c.json()
+        self.assertTrue(caps["push_devices"])
+        self.assertTrue(caps["notification_preferences"])
+        self.assertTrue(caps["burst_grouping"])
+        self.assertTrue(caps["unread_count"])
+        self.assertFalse(caps["reminder_schedules"])
+
+    def test_recipient_union_minus_actor_and_burst_grouping(self):
+        # Actor adds first expense -> notifies admin1, admin2, extra_watcher (NOT actor itself, NOT unlinked_member, and admin1 NOT duplicated)
+        r1 = self.client.post(
+            "/api/expenses",
+            json={
+                "family_member_id": self.family_member.id,
+                "amount": 2500.0,
+                "category": "ઘરખર્ચ",
+                "description": "Milk & Veg",
+                "date": "2026-11-10",
+            },
+            headers=self._auth_header(self.actor_member),
+        )
+        self.assertEqual(r1.status_code, 201)
+
+        # Actor should have 0 notifications
+        actor_notifs = self.client.get("/api/notifications", headers=self._auth_header(self.actor_member)).json()
+        self.assertEqual(len(actor_notifs), 0)
+
+        # Unlinked non-selected member should have 0
+        other_notifs = self.client.get("/api/notifications", headers=self._auth_header(self.unlinked_member)).json()
+        self.assertEqual(len(other_notifs), 0)
+
+        # Admin1 should have exactly 1 (deduplicated even though in both admins and expense_notify_user_ids)
+        adm1_notifs = self.client.get("/api/notifications", headers=self._auth_header(self.admin1)).json()
+        self.assertEqual(len(adm1_notifs), 1)
+        self.assertEqual(adm1_notifs[0]["params"]["type"], "expense_added")
+        self.assertEqual(adm1_notifs[0]["params"]["count"], 1)
+        self.assertAlmostEqual(adm1_notifs[0]["params"]["amount"], 2500.0)
+
+        # Extra watcher and admin2 each received 1
+        self.assertEqual(
+            self.client.get("/api/notifications/unread-count", headers=self._auth_header(self.extra_watcher)).json()["unread_count"],
+            1,
+        )
+        self.assertEqual(
+            self.client.get("/api/notifications/unread-count", headers=self._auth_header(self.admin2)).json()["unread_count"],
+            1,
+        )
+
+        # Second expense by SAME actor within 2-minute window merges into existing unread notification
+        r2 = self.client.post(
+            "/api/expenses",
+            json={
+                "family_member_id": self.family_member.id,
+                "amount": 1500.0,
+                "category": "ઘરખર્ચ",
+                "description": "Groceries",
+                "date": "2026-11-10",
+            },
+            headers=self._auth_header(self.actor_member),
+        )
+        self.assertEqual(r2.status_code, 201)
+
+        adm1_after = self.client.get("/api/notifications", headers=self._auth_header(self.admin1)).json()
+        self.assertEqual(len(adm1_after), 1)
+        self.assertEqual(adm1_after[0]["params"]["count"], 2)
+        self.assertAlmostEqual(adm1_after[0]["params"]["amount"], 4000.0)
+
+        # If admin1 deletes that expense, admin2 + extra_watcher get expense_deleted; admin1 (actor) does not
+        del_resp = self.client.delete(
+            f"/api/expenses/{r2.json()['id']}",
+            headers=self._auth_header(self.admin1),
+        )
+        self.assertEqual(del_resp.status_code, 204)
+        adm2_notifs = self.client.get("/api/notifications", headers=self._auth_header(self.admin2)).json()
+        kinds = {n["kind"] for n in adm2_notifs}
+        self.assertIn("expense_deleted", kinds)
+
+    def test_since_cursor_devices_and_preferences(self):
+        # Admin1 sends reminder to actor_member
+        res = self.client.post(
+            f"/api/family-members/{self.family_member.id}/notify",
+            json={"user_ids": [self.actor_member.id], "message": "Add Nov bill"},
+            headers=self._auth_header(self.admin1),
+        )
+        self.assertEqual(res.status_code, 200)
+        first_list = self.client.get("/api/notifications", headers=self._auth_header(self.actor_member)).json()
+        self.assertEqual(len(first_list), 1)
+        first_id = first_list[0]["id"]
+
+        # Polling ?since=first_id returns empty
+        since_empty = self.client.get(
+            f"/api/notifications?since={first_id}",
+            headers=self._auth_header(self.actor_member),
+        ).json()
+        self.assertEqual(len(since_empty), 0)
+
+        # Second reminder -> ?since=first_id returns only new item
+        self.client.post(
+            f"/api/family-members/{self.family_member.id}/notify",
+            json={"user_ids": [self.actor_member.id], "message": "Add Dec bill"},
+            headers=self._auth_header(self.admin1),
+        )
+        since_new = self.client.get(
+            f"/api/notifications?since={first_id}",
+            headers=self._auth_header(self.actor_member),
+        ).json()
+        self.assertEqual(len(since_new), 1)
+        self.assertEqual(since_new[0]["params"]["custom_message"], "Add Dec bill")
+
+        # Device registration + deletion
+        reg = self.client.post(
+            "/api/devices",
+            json={"token": "fcm-tok-abc-123", "platform": "android", "app_version": "1.1.72"},
+            headers=self._auth_header(self.actor_member),
+        )
+        self.assertEqual(reg.status_code, 200)
+        self.assertEqual(reg.json()["token"], "fcm-tok-abc-123")
+
+        unreg = self.client.delete("/api/devices/fcm-tok-abc-123", headers=self._auth_header(self.actor_member))
+        self.assertEqual(unreg.status_code, 204)
+
+        # Notification preferences round-trip
+        put_pref = self.client.put(
+            "/api/notification-preferences",
+            json={
+                "expenses_enabled": True,
+                "reminders_enabled": False,
+                "admin_enabled": True,
+                "quiet_start_hour": 22,
+                "quiet_end_hour": 7,
+            },
+            headers=self._auth_header(self.actor_member),
+        )
+        self.assertEqual(put_pref.status_code, 200)
+        self.assertFalse(put_pref.json()["reminders_enabled"])
+        self.assertEqual(put_pref.json()["quiet_start_hour"], 22)
+
+        get_pref = self.client.get("/api/notification-preferences", headers=self._auth_header(self.actor_member))
+        self.assertEqual(get_pref.status_code, 200)
+        self.assertFalse(get_pref.json()["reminders_enabled"])
+        self.assertEqual(get_pref.json()["quiet_end_hour"], 7)
+
+    def test_single_admin_fallback_and_patch_keywords(self):
+        # Updating member via PATCH saves both mention_keywords and expense_notify_user_ids
+        upd = self.client.patch(
+            f"/api/family-members/{self.family_member.id}",
+            json={
+                "mention_keywords": ["J.T", "jayesh"],
+                "expense_notify_user_ids": [],
+            },
+            headers=self._auth_header(self.admin1),
+        )
+        self.assertEqual(upd.status_code, 200)
+        self.assertEqual(upd.json()["mention_keywords"], ["J.T", "jayesh"])
+
+        # Deactivate admin2 so admin1 is the sole remaining recipient; admin1 receives own alert instead of silent drop
+        self.admin2.is_active = False
+        self.db.commit()
+        res = self.client.post(
+            "/api/expenses",
+            json={
+                "family_member_id": self.family_member.id,
+                "amount": 900.0,
+                "category": "ઘરખર્ચ",
+                "description": "Sole admin test",
+                "date": "2026-11-11",
+            },
+            headers=self._auth_header(self.admin1),
+        )
+        self.assertEqual(res.status_code, 201)
+        notifs = self.client.get("/api/notifications", headers=self._auth_header(self.admin1)).json()
+        self.assertEqual(len(notifs), 1)
+        self.assertEqual(notifs[0]["kind"], "expense_added")
+
+
+if __name__ == "__main__":
+    unittest.main()

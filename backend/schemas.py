@@ -80,6 +80,8 @@ class FamilyMemberUpdate(BaseModel):
     is_active: Optional[bool] = None
     allowed_user_ids: Optional[List[int]] = None
     expense_notify_user_ids: Optional[List[int]] = None
+    mention_keywords: Optional[List[str]] = None
+    cashbook_accounts: Optional[List[str]] = None
 
 class FamilyMemberUpdateAccess(BaseModel):
     allowed_user_ids: List[int] = []
@@ -154,8 +156,57 @@ class NotificationResponse(BaseModel):
     message: str
     kind: str
     action_url: Optional[str] = None
+    params: Dict[str, Any] = Field(default_factory=dict)
     is_read: bool
+    read_at: Optional[UtcDatetime] = None
     created_at: UtcDatetime
+
+    class Config:
+        from_attributes = True
+
+
+class NotificationUnreadCountResponse(BaseModel):
+    unread_count: int
+    latest_id: Optional[int] = None
+
+
+class CapabilitiesResponse(BaseModel):
+    push_devices: bool = True
+    notification_preferences: bool = True
+    burst_grouping: bool = True
+    unread_count: bool = True
+    reminder_schedules: bool = False
+    auto_rules: bool = True
+    csv_upload_permissions: bool = True
+
+
+class DeviceTokenRegister(BaseModel):
+    token: str
+    platform: str = "android"
+    app_version: Optional[str] = None
+
+
+class DeviceTokenResponse(BaseModel):
+    id: int
+    token: str
+    platform: str
+    app_version: Optional[str] = None
+    last_seen_at: UtcDatetime
+
+    class Config:
+        from_attributes = True
+
+
+class NotificationPreferencePayload(BaseModel):
+    expenses_enabled: bool = True
+    reminders_enabled: bool = True
+    admin_enabled: bool = True
+    quiet_start_hour: Optional[int] = Field(default=None, ge=0, le=23)
+    quiet_end_hour: Optional[int] = Field(default=None, ge=0, le=23)
+
+
+class NotificationPreferenceResponse(NotificationPreferencePayload):
+    updated_at: Optional[UtcDatetime] = None
 
     class Config:
         from_attributes = True

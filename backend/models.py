@@ -54,12 +54,39 @@ class Notification(Base):
     message = Column(String, nullable=False)
     kind = Column(String, default="info", nullable=False) # "add_expense_reminder" | "expense_added"
     action_url = Column(String, nullable=True)
+    params = Column(JSON, default=dict, nullable=False)
     is_read = Column(Boolean, default=False, nullable=False, index=True)
+    read_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
 
     __table_args__ = (
         Index("ix_notifications_user_read", "user_id", "is_read", "created_at"),
     )
+
+
+class DeviceToken(Base):
+    __tablename__ = "device_tokens"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    token = Column(String, unique=True, index=True, nullable=False)
+    platform = Column(String, default="android", nullable=False)
+    app_version = Column(String, nullable=True)
+    last_seen_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+
+
+class NotificationPreference(Base):
+    __tablename__ = "notification_preferences"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), unique=True, nullable=False, index=True)
+    expenses_enabled = Column(Boolean, default=True, nullable=False)
+    reminders_enabled = Column(Boolean, default=True, nullable=False)
+    admin_enabled = Column(Boolean, default=True, nullable=False)
+    quiet_start_hour = Column(Integer, nullable=True)
+    quiet_end_hour = Column(Integer, nullable=True)
+    updated_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
 
 
 class FamilyExpense(Base):
