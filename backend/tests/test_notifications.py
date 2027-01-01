@@ -115,7 +115,7 @@ class TestNotificationEngine(unittest.TestCase):
         c = self.client.get("/api/capabilities")
         self.assertEqual(c.status_code, 200)
         caps = c.json()
-        self.assertTrue(caps["push_devices"])
+        self.assertFalse(caps["push_devices"])
         self.assertTrue(caps["notification_preferences"])
         self.assertTrue(caps["burst_grouping"])
         self.assertTrue(caps["unread_count"])
@@ -286,6 +286,50 @@ class TestNotificationEngine(unittest.TestCase):
         notifs = self.client.get("/api/notifications", headers=self._auth_header(self.admin1)).json()
         self.assertEqual(len(notifs), 1)
         self.assertEqual(notifs[0]["kind"], "expense_added")
+
+    def test_fcm_push_sender_dispatch_and_stale_token_pruning(self):
+        import json as _json
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        import push_sender
+
+        push_sender.reset_token_cache()
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        pem = key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        ).decode("utf-8")
+        os.environ["FIREBASE_SERVICE_ACCOUNT_JSON"] = _json.dumps(
+            {
+                "project_id": "vadsak-test-proj",
+                "client_email": "push@vadsak-test-proj.iam.gserviceaccount.com",
+                "private_key": pem,
+            }
+        )
+        try:
+            calls = []
+
+            def fake_post(url: str, body: bytes, headers: dict):
+                calls.append((url, body.decode("utf-8"), headers))
+                if "oauth2.googleapis.com" in url:
+                    return 200, _json.dumps({"access_token": "ya29.test-token", "expires_in": 3600})
+                if "stale-tok" in body.decode("utf-8"):
+                    return 404, '{"error":{"status":"NOT_FOUND","details":[{"errorCode":"UNREGISTERED"}]}}'
+                return 200, '{"name":"projects/vadsak-test-proj/messages/1"}'
+
+            stale = push_sender.send_sync_push_to_tokens(
+                ["valid-tok-1", "stale-tok-2"],
+                kind="expense_added",
+                http_post=fake_post,
+            )
+            self.assertEqual(stale, ["stale-tok-2"])
+            self.assertEqual(len(calls), 3)
+            self.assertIn('"priority": "HIGH"', calls[1][1])
+            self.assertTrue(self.client.get("/api/capabilities").json()["push_devices"])
+        finally:
+            os.environ.pop("FIREBASE_SERVICE_ACCOUNT_JSON", None)
+            push_sender.reset_token_cache()
 
 
 if __name__ == "__main__":

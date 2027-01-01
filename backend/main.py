@@ -4,7 +4,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.security import OAuth2PasswordRequestForm
 from pydantic import BaseModel
-from sqlalchemy import text, func, distinct
+from sqlalchemy import event, text, func, distinct
 from sqlalchemy.orm import Session
 from contextlib import asynccontextmanager
 from typing import List, Optional
@@ -13,6 +13,7 @@ import models
 import schemas
 import auth
 import consolidated_service
+import push_sender
 from database import engine, Base, get_db
 
 # Lifespan manager to handle database startup seeding
@@ -239,7 +240,7 @@ def fast_health_check():
 @app.get("/api/capabilities", response_model=schemas.CapabilitiesResponse)
 def get_capabilities():
     return schemas.CapabilitiesResponse(
-        push_devices=True,
+        push_devices=push_sender.is_fcm_configured(),
         notification_preferences=True,
         burst_grouping=True,
         unread_count=True,
@@ -457,6 +458,20 @@ def _push_notification(
     from cache_utils import entity_cache
     entity_cache.invalidate(f"notif:{user_id}")
     entity_cache.invalidate("admin_notifications")
+    pending = db.info.setdefault("_pending_fcm_pushes", [])
+    pending.append((user_id, kind))
+
+
+@event.listens_for(Session, "after_commit")
+def _flush_pending_fcm_pushes(session: Session):
+    pending = session.info.pop("_pending_fcm_pushes", None)
+    if pending:
+        push_sender.enqueue_user_pushes(pending)
+
+
+@event.listens_for(Session, "after_rollback")
+def _clear_pending_fcm_pushes(session: Session):
+    session.info.pop("_pending_fcm_pushes", None)
 
 
 @app.get("/api/family-members", response_model=List[schemas.FamilyMemberResponse])
